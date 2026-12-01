@@ -7,6 +7,49 @@ import { messaging } from "@/lib/firebase";
 
 const VAPID_KEY = process.env.NEXT_PUBLIC_FIREBASE_VAPID_KEY || "";
 
+export type PushErrorKind = "permission" | "service" | "configuration" | "connection" | "unknown";
+export type PushError = { kind: PushErrorKind; message: string };
+
+export function describePushError(cause: unknown): PushError {
+  const error = cause as { code?: string; message?: string } | null;
+  const code = error?.code || "";
+  const message = error?.message || "";
+  if (/permission|denied|blocked/i.test(`${code} ${message}`)) {
+    return {
+      kind: "permission",
+      message: "Notifications are blocked for this site. Allow them in browser settings, then try again.",
+    };
+  }
+  if (
+    /token-subscribe-failed|push service|push registration|registration failed|service error/i.test(
+      `${code} ${message}`,
+    )
+  ) {
+    return {
+      kind: "service",
+      message:
+        "The browser allowed notifications but its push service could not register this device. Check system notification settings, browser updates and your network, then retry.",
+    };
+  }
+  if (/not configured|invalid-vapid|vapid|invalid.*key|sender.?id|project.?id/i.test(`${code} ${message}`)) {
+    return {
+      kind: "configuration",
+      message:
+        "Push setup needs attention from your site administrator. Browser permission alone cannot complete registration.",
+    };
+  }
+  if (/network|fetch|offline|failed to connect/i.test(`${code} ${message}`)) {
+    return {
+      kind: "connection",
+      message: "The push service or application server could not be reached. Check your connection and retry.",
+    };
+  }
+  return {
+    kind: "unknown",
+    message: "Could not register this device for push notifications. Please retry or contact your site administrator.",
+  };
+}
+
 function workerUrl() {
   const config = {
     apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -50,7 +93,14 @@ export function usePushNotifications() {
   const [isSubscribed, setIsSubscribed] = useState(false);
   const [permission, setPermission] = useState<NotificationPermission>("default");
   const [isProcessing, setIsProcessing] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PushError | null>(null);
+
+  const refreshPermission = useCallback(() => {
+    if (typeof Notification !== "undefined") {
+      setPermission(Notification.permission);
+      if (Notification.permission !== "granted") setIsSubscribed(false);
+    }
+  }, []);
 
   const register = useCallback(async () => {
     if (!localStorage.getItem("token")) throw new Error("Sign in to enable notifications.");
@@ -63,19 +113,29 @@ export function usePushNotifications() {
     setError(null);
   }, []);
 
-  const subscribeUser = useCallback(async () => {
+  const subscribeUser = useCallback(async (): Promise<boolean> => {
     setIsProcessing(true);
     setError(null);
     try {
       let nextPermission = Notification.permission;
       if (nextPermission === "default") nextPermission = await Notification.requestPermission();
       setPermission(nextPermission);
-      if (nextPermission !== "granted")
-        throw new Error("Allow notifications in your browser settings to receive updates.");
+      if (nextPermission !== "granted") {
+        setIsSubscribed(false);
+        if (nextPermission === "default") {
+          setError({
+            kind: "permission",
+            message: "The browser prompt was dismissed. Select Allow when you are ready to receive device alerts.",
+          });
+        }
+        return false;
+      }
       await register();
+      return true;
     } catch (cause) {
       setIsSubscribed(false);
-      setError(cause instanceof Error ? cause.message : "Could not enable notifications.");
+      setError(describePushError(cause));
+      return false;
     } finally {
       setIsProcessing(false);
     }
@@ -90,7 +150,7 @@ export function usePushNotifications() {
       await deleteToken(client);
       setIsSubscribed(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not disable notifications.");
+      setError(describePushError(cause));
     } finally {
       setIsProcessing(false);
     }
@@ -99,24 +159,29 @@ export function usePushNotifications() {
   useEffect(() => {
     let mounted = true;
     const check = async () => {
-      const supported =
-        typeof window !== "undefined" &&
-        "serviceWorker" in navigator &&
-        "Notification" in window &&
-        window.isSecureContext &&
-        (await firebaseMessagingSupported());
-      if (!mounted) return;
-      setIsSupported(supported);
-      setIsConfigured(Boolean(messaging() && VAPID_KEY));
-      if ("Notification" in window) setPermission(Notification.permission);
-      if (supported && Notification.permission === "granted" && localStorage.getItem("token")) {
-        try {
-          await register();
-        } catch (cause) {
-          if (mounted) setError(cause instanceof Error ? cause.message : "Could not register this device.");
+      try {
+        const supported =
+          typeof window !== "undefined" &&
+          "serviceWorker" in navigator &&
+          "Notification" in window &&
+          window.isSecureContext &&
+          (await firebaseMessagingSupported());
+        if (!mounted) return;
+        setIsSupported(supported);
+        setIsConfigured(Boolean(messaging() && VAPID_KEY));
+        if ("Notification" in window) setPermission(Notification.permission);
+        if (supported && Notification.permission === "granted" && localStorage.getItem("token")) {
+          try {
+            await register();
+          } catch (cause) {
+            if (mounted) setError(describePushError(cause));
+          }
         }
+      } catch (cause) {
+        if (mounted) setError(describePushError(cause));
+      } finally {
+        if (mounted) setIsProcessing(false);
       }
-      if (mounted) setIsProcessing(false);
     };
     void check();
     return () => {
@@ -124,5 +189,24 @@ export function usePushNotifications() {
     };
   }, [register]);
 
-  return { isSupported, isConfigured, isSubscribed, permission, isProcessing, error, subscribeUser, unsubscribeUser };
+  useEffect(() => {
+    window.addEventListener("focus", refreshPermission);
+    document.addEventListener("visibilitychange", refreshPermission);
+    return () => {
+      window.removeEventListener("focus", refreshPermission);
+      document.removeEventListener("visibilitychange", refreshPermission);
+    };
+  }, [refreshPermission]);
+
+  return {
+    isSupported,
+    isConfigured,
+    isSubscribed,
+    permission,
+    isProcessing,
+    error,
+    subscribeUser,
+    unsubscribeUser,
+    refreshPermission,
+  };
 }

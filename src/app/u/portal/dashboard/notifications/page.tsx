@@ -57,13 +57,18 @@ export default function NotificationsPage() {
         setLoading(false);
       }
     },
-    [request, toast],
+    [request],
   );
 
   useEffect(() => {
     load();
     const timer = window.setInterval(() => load(true), 60000);
-    return () => window.clearInterval(timer);
+    const refresh = () => void load(true);
+    window.addEventListener("notifications-updated", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("notifications-updated", refresh);
+    };
   }, [load]);
   const visible = useMemo(
     () => items.filter((item) => filter === "all" || (filter === "read" ? item.read : !item.read)),
