@@ -88,6 +88,8 @@ type ReportData = {
   success: boolean;
   count: number;
   summary?: ReportSummary;
+  academicYear?: string;
+  yearBreakdown?: { academicYear: string; count: number; positive: number; negative: number; net: number }[];
   data: any[];
 };
 
@@ -104,6 +106,7 @@ export default function DynamicReportsPage() {
   const [level, setLevel] = useState<"college" | "department" | "faculty">("college");
   const [levelId, setLevelId] = useState("");
   const [academicYear, setAcademicYear] = useState("all");
+  const [availableYears, setAvailableYears] = useState<string[]>([]);
   const [creditType, setCreditType] = useState<"all" | "positive" | "negative">("all");
   const [status, setStatus] = useState<"all" | "approved" | "pending" | "rejected">("all");
   const [startDate, setStartDate] = useState("");
@@ -121,6 +124,17 @@ export default function DynamicReportsPage() {
   const [reportData, setReportData] = useState<ReportData | null>(null);
 
   const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+
+  useEffect(() => {
+    if (!token) return;
+    fetch(`${API_BASE_URL}/application-settings`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((result) => {
+        const years = result?.data?.academicYears?.map((year: { id: string }) => year.id).filter(Boolean) || [];
+        setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
+      })
+      .catch(() => {});
+  }, [token]);
 
   useEffect(() => {
     const fetchAllUsers = async () => {
@@ -180,6 +194,12 @@ export default function DynamicReportsPage() {
       const data = await response.json();
       if (data.success) {
         setReportData(data);
+        if (academicYear === "all") {
+          const years = (data.yearBreakdown || [])
+            .map((row: { academicYear: string }) => row.academicYear)
+            .filter((year: string) => year !== "Unspecified");
+          setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
+        }
         setPreviewPage(1);
       } else {
         if (response.status === 404) {
@@ -270,7 +290,7 @@ export default function DynamicReportsPage() {
       } else {
         const link = document.createElement("a");
         link.href = url;
-        link.download = `FCS_Report_${level}_${Date.now()}.${format === "excel" ? "xlsx" : "pdf"}`;
+        link.download = `FCS_Report_${level}_${academicYear === "all" ? "all_years" : academicYear}_${Date.now()}.${format === "excel" ? "xlsx" : "pdf"}`;
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -317,6 +337,19 @@ export default function DynamicReportsPage() {
     } finally {
       setIsSharing(false);
     }
+  };
+
+  const showOverallReport = () => {
+    setView("transactions");
+    setLevel("college");
+    setLevelId("");
+    setFacultyQuery("");
+    setAcademicYear("all");
+    setCreditType("all");
+    setStatus("all");
+    setStartDate("");
+    setEndDate("");
+    setPreviewPage(1);
   };
 
   const getStatusColor = (s: string) => {
@@ -625,6 +658,7 @@ export default function DynamicReportsPage() {
                 <thead className="bg-muted border-b">
                   <tr className="text-left">
                     <th className="p-4 text-caption font-bold text-muted-foreground">Date</th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground">Academic year</th>
                     <th className="p-4 text-caption font-bold text-muted-foreground">Faculty Associate</th>
                     <th className="p-4 text-caption font-bold text-muted-foreground">Institutional Activity</th>
                     <th className="p-4 text-caption font-bold text-muted-foreground">Type</th>
@@ -637,6 +671,9 @@ export default function DynamicReportsPage() {
                     <tr key={i} className="hover:bg-muted/50 transition-colors">
                       <td className="p-4 whitespace-nowrap text-foreground-2 tabular-nums text-caption">
                         {row.createdAt ? format(parseISO(row.createdAt), "dd MMM yyyy") : "N/A"}
+                      </td>
+                      <td className="p-4 whitespace-nowrap text-caption text-foreground-2">
+                        {row.academicYear || "Unspecified"}
                       </td>
                       <td className="p-4">
                         <div className="font-bold text-foreground">{row.facultySnapshot?.name || "Unknown"}</div>
@@ -750,6 +787,9 @@ export default function DynamicReportsPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Button variant="outline" className="font-semibold h-10" onClick={showOverallReport}>
+            <LayoutDashboard className="h-4 w-4 mr-2" /> Overall Report
+          </Button>
           <Button
             variant="outline"
             className="font-semibold h-10 px-6"
@@ -935,12 +975,17 @@ export default function DynamicReportsPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="z-[200]">
-                    <SelectItem value="all">Comprehensive Audit</SelectItem>
-                    <SelectItem value="2025-26">Academic Year 2025-26</SelectItem>
-                    <SelectItem value="2024-25">Academic Year 2024-25</SelectItem>
-                    <SelectItem value="2023-24">Academic Year 2023-24</SelectItem>
+                    <SelectItem value="all">All academic years (overall)</SelectItem>
+                    {availableYears.map((year) => (
+                      <SelectItem key={year} value={year}>
+                        Academic Year {year}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
+                <p className="text-caption text-muted-foreground">
+                  Includes every recorded year. Use Overall Report above to clear all other filters.
+                </p>
               </div>
 
               {view === "transactions" && (
@@ -1002,7 +1047,58 @@ export default function DynamicReportsPage() {
           </Card>
         </aside>
 
-        <main className="lg:col-span-3">{renderPreview()}</main>
+        <main className="lg:col-span-3 space-y-6">
+          <div className="rounded-lg border border-primary/20 bg-primary/5 px-5 py-4">
+            <p className="text-sm font-bold text-foreground">
+              {academicYear === "all"
+                ? "Overall report · All academic years"
+                : `Academic year report · ${academicYear}`}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1">
+              {level === "college"
+                ? "All institutions"
+                : level === "department"
+                  ? `Department: ${levelId || "all"}`
+                  : `Faculty: ${facultyQuery || "all"}`}
+              {startDate || endDate
+                ? ` · Date range: ${startDate || "earliest"} to ${endDate || "latest"}`
+                : " · Entire history"}
+            </p>
+          </div>
+          {renderPreview()}
+          {!isLoading && reportData?.yearBreakdown?.length ? (
+            <Card className="shadow-none border-border">
+              <CardHeader>
+                <CardTitle className="text-base">Academic year breakdown</CardTitle>
+                <CardDescription>Activities and credit points included in this report.</CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-muted-foreground">
+                      <th className="py-2">Academic year</th>
+                      <th className="py-2 text-right">Activities</th>
+                      <th className="py-2 text-right">Positive</th>
+                      <th className="py-2 text-right">Negative</th>
+                      <th className="py-2 text-right">Net</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reportData.yearBreakdown.map((year) => (
+                      <tr key={year.academicYear} className="border-b last:border-0">
+                        <td className="py-2 font-medium">{year.academicYear}</td>
+                        <td className="py-2 text-right tabular-nums">{year.count.toLocaleString()}</td>
+                        <td className="py-2 text-right tabular-nums">{year.positive.toLocaleString()}</td>
+                        <td className="py-2 text-right tabular-nums">{year.negative.toLocaleString()}</td>
+                        <td className="py-2 text-right font-semibold tabular-nums">{year.net.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          ) : null}
+        </main>
       </div>
     </div>
   );

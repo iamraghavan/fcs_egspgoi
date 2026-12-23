@@ -108,6 +108,12 @@ test("OA journey: login -> issue a negative remark -> appears in history and low
       { timeout: 30_000 },
     )
     .toBe(before - 5);
+  await expect
+    .poll(async () => {
+      const emails = await (await page.request.get(`${API}/__test__/emails`)).json();
+      return emails.find((email: { to: string }) => email.to === USERS.faculty2.email)?.html || "";
+    })
+    .toContain("Official Remark Recorded");
   await page.goto(`/u/portal/dashboard/oa/history?uid=${USERS.oa.id}`);
   await expect(page.getByText(/unauthorised absence/i).first()).toBeVisible();
 });

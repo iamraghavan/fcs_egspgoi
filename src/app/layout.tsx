@@ -6,6 +6,7 @@ import { GlobalAlert } from "@/components/ui/global-alert";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Inter } from "next/font/google";
 import { ACCENT_BOOT_SCRIPT } from "@/lib/accent";
+import { DevConsoleBanner } from "@/components/dev-console-banner";
 
 // Inter is the only UI font (weights 400/500/600 per the design system).
 const inter = Inter({
@@ -32,6 +33,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: ACCENT_BOOT_SCRIPT }} />
       </head>
       <body className="antialiased" suppressHydrationWarning>
+        <DevConsoleBanner />
         <ThemeProvider>
           <AlertProvider>
             {children}

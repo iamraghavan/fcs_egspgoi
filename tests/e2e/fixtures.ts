@@ -32,7 +32,8 @@ export const test = base.extend<{ blocked: string[] }>({
     const blocked: string[] = [];
     await context.route("**/*", async (route) => {
       const url = new URL(route.request().url());
-      if (["localhost", "127.0.0.1"].includes(url.hostname) || url.protocol === "data:" || url.protocol === "blob:")
+      const localHost = ["localhost", "127.0.0.1"].includes(url.hostname);
+      if ((localHost && ["9002", "5050"].includes(url.port)) || url.protocol === "data:" || url.protocol === "blob:")
         return route.continue();
       if (url.hostname === "challenges.cloudflare.com") {
         return route.fulfill({ status: 200, contentType: "application/javascript", body: TURNSTILE_STUB });
@@ -41,8 +42,11 @@ export const test = base.extend<{ blocked: string[] }>({
       return route.abort("blockedbyclient");
     });
     await use(blocked);
-    const prod = blocked.filter((u) => PRODUCTION.test(u));
-    expect(prod, `website tried to contact real services: ${prod.join(", ")}`).toEqual([]);
+    const unsafe = blocked.filter((u) => {
+      const url = new URL(u);
+      return PRODUCTION.test(u) || ["localhost", "127.0.0.1"].includes(url.hostname);
+    });
+    expect(unsafe, `website tried to contact another API or a real service: ${unsafe.join(", ")}`).toEqual([]);
   },
   page: async ({ page, blocked }, use) => {
     void blocked;

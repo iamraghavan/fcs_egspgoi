@@ -63,6 +63,7 @@ Test accounts are listed in `../backend/README.md` (password `Test-Passw0rd-123!
 | `corepack pnpm lint` / `typecheck` / `format` | ESLint / TypeScript / Prettier                                                                                                                                           |
 
 Tests named **`[BUG] …`** document known bugs and are expected to fail until fixed.
+For the Chrome DevTools plugin and browser storage audit, see [Browser DevTools testing](docs/browser-devtools-testing.md).
 CI (`.github/workflows/ci.yml`) runs lint, type check, unit tests and a production build on every push.
 
 ## 3. Configuration
