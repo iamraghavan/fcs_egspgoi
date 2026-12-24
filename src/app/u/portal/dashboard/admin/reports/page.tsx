@@ -4,15 +4,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { chartTooltipStyle } from "@/lib/chart-theme";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  SelectGroup,
-  SelectLabel,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   Bar,
   BarChart,
@@ -31,14 +23,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAlert } from "@/context/alert-context";
 import { colleges } from "@/lib/colleges";
+import { useApplicationSettings } from "@/lib/application-settings";
 import {
   FileDown,
   Share2,
   Search,
   Filter,
   LayoutDashboard,
-  Building2,
-  User,
   Loader2,
   PieChart as PieChartIcon,
   TrendingUp,
@@ -54,7 +45,6 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { format, parseISO } from "date-fns";
 import { cn } from "@/lib/utils";
-import _ from "lodash";
 import * as R from "ramda";
 
 const API_BASE_URL = "/api/v1";
@@ -62,6 +52,7 @@ const API_BASE_URL = "/api/v1";
 type Faculty = {
   _id: string;
   name: string;
+  college: string;
   department: string;
   facultyID: string;
 };
@@ -90,102 +81,219 @@ type ReportData = {
   summary?: ReportSummary;
   academicYear?: string;
   yearBreakdown?: { academicYear: string; count: number; positive: number; negative: number; net: number }[];
+  collegeBreakdown?: { college: string; count: number; positive: number; negative: number; net: number }[];
+  departmentBreakdown?: {
+    college: string;
+    department: string;
+    count: number;
+    positive: number;
+    negative: number;
+    net: number;
+  }[];
   data: any[];
 };
+
+function canonicalAcademicYear(value: string) {
+  return value.replace(/^(\d{4})-(\d{2})$/, (_, start, end) =>
+    String(Number(start) + 1).slice(-2) === end ? `${start}-${Number(start) + 1}` : `${start}-${end}`,
+  );
+}
 
 export default function DynamicReportsPage() {
   const { toast } = useToast();
   const { showAlert } = useAlert();
+  const { settings } = useApplicationSettings();
   const [isLoading, setIsLoading] = useState(true);
   const [isSharing, setIsSharing] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
 
   const [view, setView] = useState<"transactions" | "ranking">("transactions");
   const [sortBy, setSortBy] = useState<"total" | "positive" | "negative" | "count">("total");
   const [order, setOrder] = useState<"desc" | "asc">("desc");
 
-  const [level, setLevel] = useState<"college" | "department" | "faculty">("college");
-  const [levelId, setLevelId] = useState("");
+  const [institutionId, setInstitutionId] = useState("all");
+  const [collegeName, setCollegeName] = useState("all");
+  const [departmentName, setDepartmentName] = useState("all");
+  const [facultyId, setFacultyId] = useState("");
   const [academicYear, setAcademicYear] = useState("all");
   const [availableYears, setAvailableYears] = useState<string[]>([]);
+  const [isYearsLoading, setIsYearsLoading] = useState(true);
   const [creditType, setCreditType] = useState<"all" | "positive" | "negative">("all");
-  const [status, setStatus] = useState<"all" | "approved" | "pending" | "rejected">("all");
+  const [status, setStatus] = useState<"all" | "approved" | "pending" | "rejected" | "appealed" | "deleted">("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const invalidDateRange = Boolean(startDate && endDate && startDate > endDate);
 
   const [previewPage, setPreviewPage] = useState(1);
   const previewLimit = 15;
 
   const [facultyQuery, setFacultyQuery] = useState("");
-  const [allUsers, setAllUsers] = useState<Faculty[]>([]);
+  const [facultySuggestions, setFacultySuggestions] = useState<Faculty[]>([]);
   const [showFacultySuggestions, setShowFacultySuggestions] = useState(false);
   const [isUsersLoading, setIsUsersLoading] = useState(false);
   const suggestionRef = useRef<HTMLDivElement>(null);
 
   const [reportData, setReportData] = useState<ReportData | null>(null);
+  const [observedColleges, setObservedColleges] = useState<Record<string, string[]>>({});
+
+  const level = facultyId
+    ? "faculty"
+    : departmentName !== "all"
+      ? "department"
+      : collegeName !== "all"
+        ? "college"
+        : institutionId !== "all"
+          ? "institution"
+          : "overall";
+
+  const institutions = useMemo(
+    () => settings?.institutions || [{ id: "egsp", name: "E.G.S. Pillay Group of Institutions" }],
+    [settings],
+  );
+  const organizationColleges = useMemo(() => {
+    const configured =
+      settings?.colleges ||
+      Object.entries(colleges).map(([name, groups]) => ({
+        id: name,
+        name,
+        institutionId: "egsp",
+        departments: [...new Set(Object.values(groups).flat())].map((department) => ({
+          id: department,
+          name: department,
+        })),
+      }));
+    const names = new Set(configured.map((college) => college.name));
+    const historical = Object.entries(observedColleges)
+      .filter(([name]) => !names.has(name))
+      .map(([name, departments]) => ({
+        id: `historical-${name}`,
+        name,
+        institutionId: "historical",
+        departments: departments.map((department) => ({ id: department, name: department })),
+      }));
+    return [...configured, ...historical];
+  }, [settings, observedColleges]);
+  const visibleColleges = useMemo(
+    () => organizationColleges.filter((college) => institutionId === "all" || college.institutionId === institutionId),
+    [organizationColleges, institutionId],
+  );
+  const visibleDepartments = useMemo(
+    () =>
+      [
+        ...new Set(
+          visibleColleges
+            .filter((college) => collegeName === "all" || college.name === collegeName)
+            .flatMap((college) => college.departments.map((department) => department.name)),
+        ),
+      ].sort(),
+    [visibleColleges, collegeName],
+  );
+  const scopeLabel = [
+    institutionId === "all"
+      ? "All institutions"
+      : institutions.find((item) => item.id === institutionId)?.name || institutionId,
+    collegeName !== "all" ? collegeName : "",
+    departmentName !== "all" ? departmentName : "",
+    facultyId ? facultyQuery : "",
+  ]
+    .filter(Boolean)
+    .join(" / ");
 
   const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
 
   useEffect(() => {
-    if (!token) return;
-    fetch(`${API_BASE_URL}/application-settings`, { headers: { Authorization: `Bearer ${token}` } })
+    if (!token) {
+      setIsYearsLoading(false);
+      return;
+    }
+    fetch(`${API_BASE_URL}/analytics/academic-years`, { headers: { Authorization: `Bearer ${token}` } })
       .then((response) => (response.ok ? response.json() : null))
       .then((result) => {
-        const years = result?.data?.academicYears?.map((year: { id: string }) => year.id).filter(Boolean) || [];
+        const years = Object.keys(result?.byYear || {})
+          .filter((year) => year !== "Unknown" && year !== "Unspecified")
+          .map(canonicalAcademicYear);
         setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setIsYearsLoading(false));
   }, [token]);
 
   useEffect(() => {
-    const fetchAllUsers = async () => {
-      if (!token) return;
-      setIsUsersLoading(true);
+    if (!token || facultyQuery.trim().length < 2 || facultyId) {
+      setFacultySuggestions([]);
+      setIsUsersLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setFacultySuggestions([]);
+    setIsUsersLoading(true);
+    const timer = setTimeout(async () => {
+      const params = new URLSearchParams({ q: facultyQuery.trim(), role: "faculty", limit: "10" });
+      if (institutionId !== "all") params.set("institutionId", institutionId);
+      if (collegeName !== "all") params.set("college", collegeName);
+      if (departmentName !== "all") params.set("department", departmentName);
       try {
-        const res = await fetch(`${API_BASE_URL}/users?limit=1000&sort=name`, {
+        const response = await fetch(`${API_BASE_URL}/users?${params}`, {
           headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
         });
-        const data = await res.json();
-        if (data.success) {
-          setAllUsers(data.items || []);
-        }
-      } catch (e) {
-        console.error("Failed to fetch users", e);
+        const result = await response.json();
+        if (response.ok) setFacultySuggestions(result.items || []);
+      } catch (error) {
+        if (!controller.signal.aborted) console.error("Faculty search failed", error);
       } finally {
-        setIsUsersLoading(false);
+        if (!controller.signal.aborted) setIsUsersLoading(false);
       }
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
     };
-    fetchAllUsers();
-  }, [token]);
+  }, [token, facultyQuery, facultyId, institutionId, collegeName, departmentName]);
 
-  const filteredFacultySuggestions = useMemo(() => {
-    if (!facultyQuery || facultyQuery.length < 2) return [];
-    const term = facultyQuery.toLowerCase();
-
-    return allUsers
-      .filter((f: Faculty) => {
-        const nameMatch = (f.name?.toLowerCase() || "").includes(term);
-        const idMatch = (f.facultyID?.toLowerCase() || "").includes(term);
-        const deptMatch = (f.department?.toLowerCase() || "").includes(term);
-        return nameMatch || idMatch || deptMatch;
-      })
-      .slice(0, 10);
-  }, [allUsers, facultyQuery]);
+  const reportParams = useCallback(
+    () =>
+      new URLSearchParams({
+        view,
+        level,
+        ...(view === "ranking" && { sortBy, order }),
+        ...(institutionId !== "all" && { institutionId }),
+        ...(collegeName !== "all" && { college: collegeName }),
+        ...(departmentName !== "all" && { department: departmentName }),
+        ...(facultyId && { facultyId }),
+        ...(academicYear !== "all" && { academicYear }),
+        ...(creditType !== "all" && { type: creditType }),
+        ...(status !== "all" && { status }),
+        ...(startDate && { startDate }),
+        ...(endDate && { endDate }),
+      }),
+    [
+      view,
+      level,
+      sortBy,
+      order,
+      institutionId,
+      collegeName,
+      departmentName,
+      facultyId,
+      academicYear,
+      creditType,
+      status,
+      startDate,
+      endDate,
+    ],
+  );
 
   const fetchReportPreview = useCallback(async () => {
     if (!token) return;
+    if (invalidDateRange) {
+      setReportData(null);
+      setIsLoading(false);
+      return;
+    }
 
     setIsLoading(true);
-    const params = new URLSearchParams({
-      view,
-      level,
-      ...(view === "ranking" && { sortBy, order }),
-      ...(levelId && { id: levelId }),
-      ...(academicYear !== "all" && { academicYear }),
-      ...(creditType !== "all" && { type: creditType }),
-      ...(status !== "all" && { status }),
-      ...(startDate && { startDate }),
-      ...(endDate && { endDate }),
-    });
+    const params = reportParams();
 
     try {
       const response = await fetch(`${API_BASE_URL}/reports?${params.toString()}`, {
@@ -194,10 +302,26 @@ export default function DynamicReportsPage() {
       const data = await response.json();
       if (data.success) {
         setReportData(data);
+        if (view === "transactions" && institutionId === "all" && collegeName === "all") {
+          setObservedColleges((previous) => {
+            const next = { ...previous };
+            for (const credit of data.data || []) {
+              const college = credit.facultySnapshot?.college;
+              const department = credit.facultySnapshot?.department;
+              if (!college) continue;
+              next[college] = [...new Set([...(next[college] || []), ...(department ? [department] : [])])];
+            }
+            return next;
+          });
+        }
         if (academicYear === "all") {
-          const years = (data.yearBreakdown || [])
-            .map((row: { academicYear: string }) => row.academicYear)
-            .filter((year: string) => year !== "Unspecified");
+          const years = (data.yearBreakdown || data.data || [])
+            .map((row: { academicYear?: string }) => row.academicYear)
+            .filter(
+              (year: string | undefined): year is string =>
+                Boolean(year) && year !== "Unspecified" && year !== "Unknown",
+            )
+            .map(canonicalAcademicYear);
           setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
         }
         setPreviewPage(1);
@@ -214,7 +338,7 @@ export default function DynamicReportsPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [view, sortBy, order, level, levelId, academicYear, creditType, status, startDate, endDate, token, showAlert]);
+  }, [reportParams, academicYear, view, institutionId, collegeName, token, invalidDateRange, showAlert]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -227,8 +351,10 @@ export default function DynamicReportsPage() {
     if (view !== "transactions" || !reportData?.data || !Array.isArray(reportData.data)) return null;
 
     const data = reportData.data;
+    // Deleted records are listed in the report but never add to points.
+    const counted = data.filter((item) => item.status !== "deleted");
 
-    const totalPoints = R.sum(R.map((item) => Number(item.points) || 0, data));
+    const totalPoints = R.sum(R.map((item) => Number(item.points) || 0, counted));
     const count = data.length;
 
     const statusGroups = R.groupBy((item: any) => item.status || "unknown", data);
@@ -238,18 +364,18 @@ export default function DynamicReportsPage() {
       R.filter((item: any) => item.type === "positive"),
       R.map((item: any) => Number(item.points) || 0),
       R.sum,
-    )(data);
+    )(counted);
 
     const negativePoints = R.pipe(
       R.filter((item: any) => item.type === "negative"),
       R.map((item: any) => Math.abs(Number(item.points) || 0)),
       R.sum,
-    )(data);
+    )(counted);
 
     return {
       totalPoints,
       count,
-      avgPoints: count > 0 ? totalPoints / count : 0,
+      avgPoints: counted.length > 0 ? totalPoints / counted.length : 0,
       byStatus,
       byType: [
         { type: "positive", points: positivePoints },
@@ -259,18 +385,10 @@ export default function DynamicReportsPage() {
   }, [reportData, view]);
 
   const handleDownload = async (format: "pdf" | "excel" | "html") => {
-    const params = new URLSearchParams({
-      view,
-      level,
-      ...(view === "ranking" && { sortBy, order }),
-      ...(levelId && { id: levelId }),
-      ...(academicYear !== "all" && { academicYear }),
-      ...(creditType !== "all" && { type: creditType }),
-      ...(status !== "all" && { status }),
-      ...(startDate && { startDate }),
-      ...(endDate && { endDate }),
-      format,
-    });
+    if (!reportData?.count || isLoading || invalidDateRange || isExporting) return;
+    setIsExporting(true);
+    const params = reportParams();
+    params.set("format", format);
     // The login token is sent in the Authorization header, never in the URL
     // (URLs end up in browser history and server logs).
     const previewTab = format === "html" ? window.open("", "_blank") : null;
@@ -299,24 +417,17 @@ export default function DynamicReportsPage() {
     } catch (e: any) {
       previewTab?.close();
       showAlert("Download Failed", e.message);
+    } finally {
+      setIsExporting(false);
     }
   };
 
   const generateShareLink = async () => {
+    if (!reportData?.count || isLoading || invalidDateRange) return;
     setIsSharing(true);
-    const params = new URLSearchParams({
-      view,
-      level,
-      ...(view === "ranking" && { sortBy, order }),
-      ...(levelId && { id: levelId }),
-      ...(academicYear !== "all" && { academicYear }),
-      ...(creditType !== "all" && { type: creditType }),
-      ...(status !== "all" && { status }),
-      ...(startDate && { startDate }),
-      ...(endDate && { endDate }),
-      format: "pdf",
-      share: "true",
-    });
+    const params = reportParams();
+    params.set("format", "pdf");
+    params.set("share", "true");
 
     try {
       const res = await fetch(`${API_BASE_URL}/reports/download?${params.toString()}`, {
@@ -341,8 +452,10 @@ export default function DynamicReportsPage() {
 
   const showOverallReport = () => {
     setView("transactions");
-    setLevel("college");
-    setLevelId("");
+    setInstitutionId("all");
+    setCollegeName("all");
+    setDepartmentName("all");
+    setFacultyId("");
     setFacultyQuery("");
     setAcademicYear("all");
     setCreditType("all");
@@ -737,6 +850,12 @@ export default function DynamicReportsPage() {
   };
 
   const renderPreview = () => {
+    if (invalidDateRange)
+      return (
+        <div className="rounded-lg border border-danger/30 bg-danger-bg p-6 text-sm text-danger-text">
+          The start date must be on or before the end date.
+        </div>
+      );
     if (isLoading) {
       return (
         <div className="space-y-6">
@@ -794,15 +913,19 @@ export default function DynamicReportsPage() {
             variant="outline"
             className="font-semibold h-10 px-6"
             onClick={generateShareLink}
-            disabled={!reportData || isSharing}
+            disabled={!reportData?.count || isLoading || invalidDateRange || isSharing}
           >
             {isSharing ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Share2 className="h-4 w-4 mr-2" />}
             Share Report
           </Button>
-          <Select onValueChange={(v) => handleDownload(v as any)}>
-            <SelectTrigger className="w-[160px] bg-primary text-primary-foreground border-none h-10 font-bold text-caption focus:ring-0">
-              <FileDown className="h-4 w-4 mr-2" />
-              <SelectValue placeholder="Export Audit" />
+          <Select value="" onValueChange={(v) => handleDownload(v as "pdf" | "excel" | "html")}>
+            <SelectTrigger
+              aria-label="Export report"
+              disabled={!reportData?.count || isLoading || invalidDateRange || isExporting}
+              className="w-[160px] bg-primary text-primary-foreground border-none h-10 font-bold text-caption focus:ring-0"
+            >
+              {isExporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileDown className="h-4 w-4 mr-2" />}
+              <SelectValue placeholder={isExporting ? "Preparing..." : "Export Audit"} />
             </SelectTrigger>
             <SelectContent className="z-[200]">
               <SelectItem value="pdf">Portable PDF</SelectItem>
@@ -849,122 +972,143 @@ export default function DynamicReportsPage() {
               <Separator className="bg-border" />
 
               <div className="space-y-2">
-                <label className="text-caption font-bold text-muted-foreground">Scope</label>
+                <label className="text-caption font-bold text-muted-foreground">Institution</label>
                 <Select
-                  value={level}
-                  onValueChange={(v: any) => {
-                    setLevel(v);
-                    setLevelId("");
+                  value={institutionId}
+                  onValueChange={(value) => {
+                    setInstitutionId(value);
+                    setCollegeName("all");
+                    setDepartmentName("all");
+                    setFacultyId("");
                     setFacultyQuery("");
                   }}
                 >
-                  <SelectTrigger className="bg-muted border-none focus:ring-1 focus:ring-primary h-11">
+                  <SelectTrigger
+                    aria-label="Institution"
+                    className="bg-muted border-none focus:ring-1 focus:ring-primary h-11"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="z-[200]">
-                    <SelectItem value="college">
-                      <LayoutDashboard className="h-4 w-4 mr-2 inline" /> Institution Wide
-                    </SelectItem>
-                    <SelectItem value="department">
-                      <Building2 className="h-4 w-4 mr-2 inline" /> Department Unit
-                    </SelectItem>
-                    <SelectItem value="faculty">
-                      <User className="h-4 w-4 mr-2 inline" /> Individual Member
-                    </SelectItem>
+                    <SelectItem value="all">All institutions</SelectItem>
+                    {institutions.map((institution) => (
+                      <SelectItem key={institution.id} value={institution.id}>
+                        {institution.name}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
 
-              {level === "department" && (
-                <div className="space-y-2 animate-in slide-in-from-top-2">
-                  <label className="text-caption font-bold text-muted-foreground">Select Department</label>
-                  <Select value={levelId} onValueChange={setLevelId}>
-                    <SelectTrigger className="bg-muted border-none h-11">
-                      <SelectValue placeholder="Locate unit..." />
-                    </SelectTrigger>
-                    <SelectContent className="max-h-80 z-[200]">
-                      {Object.entries(colleges).map(([collegeName, departments]) => (
-                        <SelectGroup key={collegeName}>
-                          <SelectLabel className="text-primary font-bold bg-muted/50 p-2 text-caption">
-                            {collegeName}
-                          </SelectLabel>
-                          {Object.entries(departments).map(([group, courses]) => (
-                            <SelectGroup key={group}>
-                              {courses.map((course) => (
-                                <SelectItem key={course} value={course}>
-                                  {course}
-                                </SelectItem>
-                              ))}
-                            </SelectGroup>
-                          ))}
-                        </SelectGroup>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
+              <div className="space-y-2">
+                <label className="text-caption font-bold text-muted-foreground">College</label>
+                <Select
+                  value={collegeName}
+                  onValueChange={(value) => {
+                    setCollegeName(value);
+                    setDepartmentName("all");
+                    setFacultyId("");
+                    setFacultyQuery("");
+                  }}
+                >
+                  <SelectTrigger aria-label="College" className="bg-muted border-none h-11">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-80 z-[200]">
+                    <SelectItem value="all">All colleges</SelectItem>
+                    {visibleColleges.map((college) => (
+                      <SelectItem key={college.id} value={college.name}>
+                        {college.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-              {level === "faculty" && (
-                <div className="space-y-2 animate-in slide-in-from-top-2 relative" ref={suggestionRef}>
-                  <label className="text-caption font-bold text-muted-foreground">Faculty Associate</label>
-                  <div className="relative">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-                    <Input
-                      placeholder="Search name or ID..."
-                      className="pl-9 bg-muted border-none h-11 focus:ring-1 focus:ring-primary"
-                      value={facultyQuery}
-                      onChange={(e) => {
-                        setFacultyQuery(e.target.value);
-                        setShowFacultySuggestions(true);
+              <div className="space-y-2">
+                <label className="text-caption font-bold text-muted-foreground">Department</label>
+                <Select
+                  value={departmentName}
+                  onValueChange={(value) => {
+                    setDepartmentName(value);
+                    setFacultyId("");
+                    setFacultyQuery("");
+                  }}
+                >
+                  <SelectTrigger aria-label="Department" className="bg-muted border-none h-11">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-80 z-[200]">
+                    <SelectItem value="all">All departments</SelectItem>
+                    {visibleDepartments.map((department) => (
+                      <SelectItem key={department} value={department}>
+                        {department}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2 animate-in slide-in-from-top-2 relative" ref={suggestionRef}>
+                <label className="text-caption font-bold text-muted-foreground">Faculty (optional)</label>
+                <div className="relative">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    placeholder="Search name or ID..."
+                    className="pl-9 bg-muted border-none h-11 focus:ring-1 focus:ring-primary"
+                    value={facultyQuery}
+                    onChange={(e) => {
+                      setFacultyQuery(e.target.value);
+                      setFacultyId("");
+                      setShowFacultySuggestions(true);
+                    }}
+                    onFocus={() => setShowFacultySuggestions(true)}
+                  />
+                  {facultyQuery && (
+                    <button
+                      onClick={() => {
+                        setFacultyQuery("");
+                        setFacultyId("");
                       }}
-                      onFocus={() => setShowFacultySuggestions(true)}
-                    />
-                    {facultyQuery && (
-                      <button
-                        onClick={() => {
-                          setFacultyQuery("");
-                          setLevelId("");
-                        }}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 p-1 hover:bg-border "
-                      >
-                        <X className="h-3 w-3 text-muted-foreground" />
-                      </button>
-                    )}
-                    {isUsersLoading && (
-                      <div className="absolute right-3 top-1/2 -translate-y-1/2">
-                        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                      </div>
-                    )}
-                  </div>
-                  {showFacultySuggestions && facultyQuery.length >= 2 && (
-                    <div className="absolute z-[250] w-full mt-1 bg-background border border-border shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-200 ">
-                      {filteredFacultySuggestions.length > 0 ? (
-                        filteredFacultySuggestions.map((f) => (
-                          <button
-                            key={f._id}
-                            type="button"
-                            className="w-full text-left p-3 hover:bg-muted transition-colors border-b last:border-0"
-                            onClick={() => {
-                              setLevelId(f._id);
-                              setFacultyQuery(f.name);
-                              setShowFacultySuggestions(false);
-                            }}
-                          >
-                            <p className="text-sm font-bold text-foreground">{f.name}</p>
-                            <p className="text-caption text-muted-foreground font-mono uppercase">
-                              {f.facultyID || "N/A"} &middot; {f.department || "N/A"}
-                            </p>
-                          </button>
-                        ))
-                      ) : !isUsersLoading ? (
-                        <div className="p-4 text-center text-caption text-muted-foreground italic font-medium">
-                          No associates matched "{facultyQuery}"
-                        </div>
-                      ) : null}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1 hover:bg-border "
+                    >
+                      <X className="h-3 w-3 text-muted-foreground" />
+                    </button>
+                  )}
+                  {isUsersLoading && (
+                    <div className="absolute right-3 top-1/2 -translate-y-1/2">
+                      <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
                     </div>
                   )}
                 </div>
-              )}
+                {showFacultySuggestions && facultyQuery.length >= 2 && (
+                  <div className="absolute z-[250] w-full mt-1 bg-background border border-border shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-200 ">
+                    {facultySuggestions.length > 0 ? (
+                      facultySuggestions.map((f) => (
+                        <button
+                          key={f._id}
+                          type="button"
+                          className="w-full text-left p-3 hover:bg-muted transition-colors border-b last:border-0"
+                          onClick={() => {
+                            setFacultyId(f._id);
+                            setFacultyQuery(f.name);
+                            setShowFacultySuggestions(false);
+                          }}
+                        >
+                          <p className="text-sm font-bold text-foreground">{f.name}</p>
+                          <p className="text-caption text-muted-foreground font-mono uppercase">
+                            {f.facultyID || "N/A"} &middot; {f.department || "N/A"}
+                          </p>
+                        </button>
+                      ))
+                    ) : !isUsersLoading ? (
+                      <div className="p-4 text-center text-caption text-muted-foreground italic font-medium">
+                        No associates matched "{facultyQuery}"
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </div>
 
               <Separator className="bg-border" />
 
@@ -981,6 +1125,9 @@ export default function DynamicReportsPage() {
                         Academic Year {year}
                       </SelectItem>
                     ))}
+                    {isYearsLoading && (
+                      <p className="px-2 py-1.5 text-xs text-muted-foreground">Loading academic years...</p>
+                    )}
                   </SelectContent>
                 </Select>
                 <p className="text-caption text-muted-foreground">
@@ -988,50 +1135,53 @@ export default function DynamicReportsPage() {
                 </p>
               </div>
 
-              {view === "transactions" && (
-                <div className="grid grid-cols-2 gap-3 animate-in fade-in">
-                  <div className="space-y-2">
-                    <label className="text-caption font-bold text-muted-foreground">Credit Type</label>
-                    <Select value={creditType} onValueChange={(v: any) => setCreditType(v)}>
-                      <SelectTrigger className="bg-muted border-none h-10">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="z-[200]">
-                        <SelectItem value="all">All</SelectItem>
-                        <SelectItem value="positive">Positive (+)</SelectItem>
-                        <SelectItem value="negative">Negative (-)</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-2">
-                    <label className="text-caption font-bold text-muted-foreground">Status</label>
-                    <Select value={status} onValueChange={(v: any) => setStatus(v)}>
-                      <SelectTrigger className="bg-muted border-none h-10">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="z-[200]">
-                        <SelectItem value="all">All States</SelectItem>
-                        <SelectItem value="approved">Approved</SelectItem>
-                        <SelectItem value="pending">Pending</SelectItem>
-                        <SelectItem value="rejected">Rejected</SelectItem>
-                        <SelectItem value="appealed">Appealed</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
+              <div className="grid grid-cols-2 gap-3 animate-in fade-in">
+                <div className="space-y-2">
+                  <label className="text-caption font-bold text-muted-foreground">Credit Type</label>
+                  <Select value={creditType} onValueChange={(v: any) => setCreditType(v)}>
+                    <SelectTrigger className="bg-muted border-none h-10">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="z-[200]">
+                      <SelectItem value="all">All</SelectItem>
+                      <SelectItem value="positive">Positive (+)</SelectItem>
+                      <SelectItem value="negative">Negative (-)</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
-              )}
+                <div className="space-y-2">
+                  <label className="text-caption font-bold text-muted-foreground">Status</label>
+                  <Select value={status} onValueChange={(v: any) => setStatus(v)}>
+                    <SelectTrigger className="bg-muted border-none h-10">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="z-[200]">
+                      <SelectItem value="all">All States</SelectItem>
+                      <SelectItem value="approved">Approved</SelectItem>
+                      <SelectItem value="pending">Pending</SelectItem>
+                      <SelectItem value="rejected">Rejected</SelectItem>
+                      <SelectItem value="appealed">Appealed</SelectItem>
+                      <SelectItem value="deleted">Deleted</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
 
               <div className="space-y-2">
-                <label className="text-caption font-bold text-muted-foreground">Temporal Range</label>
+                <label className="text-caption font-bold text-muted-foreground">Date range</label>
                 <div className="grid grid-cols-1 gap-2">
+                  <label className="text-xs text-muted-foreground">From</label>
                   <Input
                     type="date"
+                    aria-label="From date"
                     className="bg-muted border-none text-xs h-10"
                     value={startDate}
                     onChange={(e) => setStartDate(e.target.value)}
                   />
+                  <label className="text-xs text-muted-foreground">To</label>
                   <Input
                     type="date"
+                    aria-label="To date"
                     className="bg-muted border-none text-xs h-10"
                     value={endDate}
                     onChange={(e) => setEndDate(e.target.value)}
@@ -1055,11 +1205,7 @@ export default function DynamicReportsPage() {
                 : `Academic year report · ${academicYear}`}
             </p>
             <p className="text-xs text-muted-foreground mt-1">
-              {level === "college"
-                ? "All institutions"
-                : level === "department"
-                  ? `Department: ${levelId || "all"}`
-                  : `Faculty: ${facultyQuery || "all"}`}
+              {scopeLabel}
               {startDate || endDate
                 ? ` · Date range: ${startDate || "earliest"} to ${endDate || "latest"}`
                 : " · Entire history"}
@@ -1091,6 +1237,74 @@ export default function DynamicReportsPage() {
                         <td className="py-2 text-right tabular-nums">{year.positive.toLocaleString()}</td>
                         <td className="py-2 text-right tabular-nums">{year.negative.toLocaleString()}</td>
                         <td className="py-2 text-right font-semibold tabular-nums">{year.net.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          ) : null}
+          {!isLoading && reportData?.collegeBreakdown?.length ? (
+            <Card className="shadow-none border-border">
+              <CardHeader>
+                <CardTitle className="text-base">College breakdown</CardTitle>
+                <CardDescription>Compare included colleges across the selected years and filters.</CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-muted-foreground">
+                      <th className="py-2">College</th>
+                      <th className="py-2 text-right">Activities</th>
+                      <th className="py-2 text-right">Positive</th>
+                      <th className="py-2 text-right">Negative</th>
+                      <th className="py-2 text-right">Net</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reportData.collegeBreakdown.map((college) => (
+                      <tr key={college.college} className="border-b last:border-0">
+                        <td className="py-2 font-medium">{college.college}</td>
+                        <td className="py-2 text-right tabular-nums">{college.count.toLocaleString()}</td>
+                        <td className="py-2 text-right tabular-nums">{college.positive.toLocaleString()}</td>
+                        <td className="py-2 text-right tabular-nums">{college.negative.toLocaleString()}</td>
+                        <td className="py-2 text-right font-semibold tabular-nums">{college.net.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          ) : null}
+          {!isLoading && reportData?.departmentBreakdown?.length ? (
+            <Card className="shadow-none border-border">
+              <CardHeader>
+                <CardTitle className="text-base">Department breakdown</CardTitle>
+                <CardDescription>Department totals within each included college.</CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-muted-foreground">
+                      <th className="py-2">College</th>
+                      <th className="py-2">Department</th>
+                      <th className="py-2 text-right">Activities</th>
+                      <th className="py-2 text-right">Positive</th>
+                      <th className="py-2 text-right">Negative</th>
+                      <th className="py-2 text-right">Net</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reportData.departmentBreakdown.map((department) => (
+                      <tr key={`${department.college}/${department.department}`} className="border-b last:border-0">
+                        <td className="py-2 font-medium">{department.college}</td>
+                        <td className="py-2">{department.department}</td>
+                        <td className="py-2 text-right tabular-nums">{department.count.toLocaleString()}</td>
+                        <td className="py-2 text-right tabular-nums">{department.positive.toLocaleString()}</td>
+                        <td className="py-2 text-right tabular-nums">{department.negative.toLocaleString()}</td>
+                        <td className="py-2 text-right font-semibold tabular-nums">
+                          {department.net.toLocaleString()}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
