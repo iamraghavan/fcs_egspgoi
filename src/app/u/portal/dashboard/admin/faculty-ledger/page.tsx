@@ -69,7 +69,7 @@ type Row = {
 type Report = {
   rows: Row[];
   summary: { facultyCount: number; positivePoints: number; negativePoints: number; netCredits: number };
-  options: { colleges: string[]; departments: string[] };
+  options: { colleges: string[]; departments: string[]; academicYears: string[] };
 };
 type Credit = {
   _id: string;
@@ -174,6 +174,7 @@ export default function FacultyLedgerPage() {
   const [rankingSort, setRankingSort] = useState<"asc" | "desc">("desc");
   const [college, setCollege] = useState("all");
   const [department, setDepartment] = useState("all");
+  const [academicYear, setAcademicYear] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [report, setReport] = useState<Report | null>(null);
@@ -191,16 +192,17 @@ export default function FacultyLedgerPage() {
   const [ledgerExporting, setLedgerExporting] = useState<"pdf" | "excel" | null>(null);
 
   const rankingParams = useCallback(
-    (format?: string) => {
-      const p = new URLSearchParams({ type, sort: rankingSort, groupBy });
+    (format?: string, searchQuery?: string) => {
+      const p = new URLSearchParams({ type, sort: rankingSort, groupBy, academicYear });
       if (college !== "all") p.set("college", college);
       if (department !== "all") p.set("department", department);
       if (startDate) p.set("startDate", startDate);
       if (endDate) p.set("endDate", endDate);
+      if (format && searchQuery?.trim()) p.set("search", searchQuery.trim());
       if (format) p.set("format", format);
       return p.toString();
     },
-    [type, rankingSort, groupBy, college, department, startDate, endDate],
+    [type, rankingSort, groupBy, academicYear, college, department, startDate, endDate],
   );
 
   const individualParams = useCallback(
@@ -294,7 +296,7 @@ export default function FacultyLedgerPage() {
         : individualParams(format);
       const path = faculty
         ? `/api/v1/admin/faculty/${encodeURIComponent(faculty.id)}/credit-ledger/export?${ledgerParams}`
-        : `/api/v1/admin/faculty-ledger/ranking/export?${rankingParams(format)}`;
+        : `/api/v1/admin/faculty-ledger/ranking/export?${rankingParams(format, rankingSearch)}`;
       const response = await fetch(`${API}${path}`, {
         headers: { Authorization: `Bearer ${localStorage.getItem("token")}` },
       });
@@ -332,11 +334,11 @@ export default function FacultyLedgerPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" disabled={!report || !!exporting} onClick={() => exportFile("pdf")}>
+          <Button variant="outline" disabled={!report || loading || !!exporting} onClick={() => exportFile("pdf")}>
             <FileText className="h-4 w-4 mr-2" />
             {exporting === "pdf" ? "Preparing..." : "Export PDF"}
           </Button>
-          <Button disabled={!report || !!exporting} onClick={() => exportFile("excel")}>
+          <Button disabled={!report || loading || !!exporting} onClick={() => exportFile("excel")}>
             <FileSpreadsheet className="h-4 w-4 mr-2" />
             {exporting === "excel" ? "Preparing..." : "Export Excel"}
           </Button>
@@ -403,6 +405,24 @@ export default function FacultyLedgerPage() {
             </Select>
           </div>
           <div className="space-y-1.5">
+            <label htmlFor="ranking-academic-year" className="text-xs font-medium text-muted-foreground">
+              Academic cycle
+            </label>
+            <Select value={academicYear} onValueChange={setAcademicYear}>
+              <SelectTrigger id="ranking-academic-year" aria-label="Academic cycle">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All academic years</SelectItem>
+                {(report?.options.academicYears || []).map((year) => (
+                  <SelectItem key={year} value={year}>
+                    {year}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1.5">
             <label htmlFor="ranking-type" className="text-xs font-medium text-muted-foreground">
               Credit type
             </label>
@@ -448,6 +468,7 @@ export default function FacultyLedgerPage() {
               setGroupBy("institution");
               setCollege("all");
               setDepartment("all");
+              setAcademicYear("all");
               setType("all");
               setRankingSort("desc");
               setRankingSearch("");
@@ -458,6 +479,7 @@ export default function FacultyLedgerPage() {
               groupBy === "institution" &&
               college === "all" &&
               department === "all" &&
+              academicYear === "all" &&
               type === "all" &&
               rankingSort === "desc" &&
               !rankingSearch &&

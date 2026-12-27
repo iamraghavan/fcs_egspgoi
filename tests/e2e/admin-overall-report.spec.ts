@@ -89,3 +89,24 @@ test("accepted appeal appears in the detailed all-year preview and combined Exce
   await page.getByRole("button", { name: "Combined All-Year Excel" }).click();
   expect((await download).suggestedFilename()).toMatch(/FCS_Overall_All_Years_.*\.xlsx$/);
 });
+
+test("faculty ledger Excel download uses the selected academic cycle and faculty search", async ({ page }) => {
+  await loginFast(page, "admin");
+  await page.goto(`/u/portal/dashboard/admin/faculty-ledger?uid=${USERS.admin.id}`);
+  await expect(page.getByRole("heading", { name: "Faculty Ledger" })).toBeVisible();
+  await page.getByRole("combobox", { name: "Academic cycle" }).click();
+  await expect(page.getByRole("option", { name: "All academic years" })).toBeVisible();
+  await page.getByRole("option", { name: "2025-2026" }).click();
+  await page.getByRole("combobox", { name: "Credit type" }).click();
+  await page.getByRole("option", { name: "Positive credits" }).click();
+  await page.getByRole("textbox", { name: "Search faculty ranking" }).fill("faculty1");
+
+  const request = page.waitForRequest((entry) => entry.url().includes("/faculty-ledger/ranking/export?"));
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export Excel" }).click();
+  const query = new URL((await request).url()).searchParams;
+  expect(query.get("academicYear")).toBe("2025-2026");
+  expect(query.get("type")).toBe("positive");
+  expect(query.get("search")).toBe("faculty1");
+  expect((await download).suggestedFilename()).toMatch(/EGSPGOI_Faculty_Ranking_.*\.xlsx$/);
+});
