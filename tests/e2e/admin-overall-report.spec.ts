@@ -1,4 +1,4 @@
-import { test, expect, resetData, loginFast, USERS } from "./fixtures";
+import { test, expect, resetData, loginFast, USERS, API } from "./fixtures";
 
 test.beforeEach(resetData);
 
@@ -67,4 +67,25 @@ test("faculty ranking and repeated PDF and Excel exports work", async ({ page })
     await page.getByRole("option", { name: format }).click();
     expect((await download).suggestedFilename()).toContain(extension);
   }
+});
+
+test("accepted appeal appears in the detailed all-year preview and combined Excel download", async ({ page }) => {
+  const session = await loginFast(page, "admin");
+  const decision = await page.request.put(`${API}/api/v1/admin/credits/negative/7c0000000000000000000005/appeal`, {
+    headers: { Authorization: `Bearer ${session.token}` },
+    data: { status: "accepted", notes: "Verified leave for the report" },
+  });
+  expect(decision.status()).toBe(200);
+  await page.goto(`/u/portal/dashboard/admin/reports?uid=${USERS.admin.id}`);
+
+  await expect(page.getByRole("heading", { name: /negative credits.*highest to lowest/i })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Appeal and decision history" })).toBeVisible();
+  await expect(page.getByText("Verified leave for the report").first()).toBeVisible();
+  await page.getByRole("combobox", { name: "Appeal status" }).click();
+  await page.getByRole("option", { name: "Accepted appeals" }).click();
+  await expect(page.getByText("Verified leave for the report").first()).toBeVisible();
+
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Combined All-Year Excel" }).click();
+  expect((await download).suggestedFilename()).toMatch(/FCS_Overall_All_Years_.*\.xlsx$/);
 });

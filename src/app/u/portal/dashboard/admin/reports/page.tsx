@@ -90,6 +90,44 @@ type ReportData = {
     negative: number;
     net: number;
   }[];
+  negativeCredits?: {
+    _id: string;
+    title: string;
+    academicYear: string;
+    status: string;
+    createdAt: string;
+    originalDeduction: number;
+    effectiveDeduction: number;
+    impactReason: string;
+    facultySnapshot?: { name?: string; facultyID?: string; college?: string; department?: string };
+    appeal?: { status?: string; reason?: string; notes?: string; createdAt?: string; updatedAt?: string };
+  }[];
+  appealHistory?: {
+    creditId: string;
+    facultyName: string;
+    college: string;
+    academicYear: string;
+    creditTitle: string;
+    source: string;
+    sequence: number;
+    status: string;
+    reason: string;
+    decisionNotes: string;
+    filedAt: string;
+    decidedAt: string;
+    reviewedBy: string;
+  }[];
+  appealSummary?: {
+    negativeRecords: number;
+    recordedDeduction: number;
+    effectiveDeduction: number;
+    appealedCredits: number;
+    events: number;
+    accepted: number;
+    rejected: number;
+    pending: number;
+    withdrawn: number;
+  };
   data: any[];
 };
 
@@ -120,11 +158,16 @@ export default function DynamicReportsPage() {
   const [isYearsLoading, setIsYearsLoading] = useState(true);
   const [creditType, setCreditType] = useState<"all" | "positive" | "negative">("all");
   const [status, setStatus] = useState<"all" | "approved" | "pending" | "rejected" | "appealed" | "deleted">("all");
+  const [appealStatus, setAppealStatus] = useState<
+    "all" | "any" | "none" | "pending" | "accepted" | "rejected" | "withdrawn"
+  >("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const invalidDateRange = Boolean(startDate && endDate && startDate > endDate);
 
   const [previewPage, setPreviewPage] = useState(1);
+  const [negativePage, setNegativePage] = useState(1);
+  const [appealPage, setAppealPage] = useState(1);
   const previewLimit = 15;
 
   const [facultyQuery, setFacultyQuery] = useState("");
@@ -264,6 +307,7 @@ export default function DynamicReportsPage() {
         ...(academicYear !== "all" && { academicYear }),
         ...(creditType !== "all" && { type: creditType }),
         ...(status !== "all" && { status }),
+        ...(appealStatus !== "all" && { appealStatus }),
         ...(startDate && { startDate }),
         ...(endDate && { endDate }),
       }),
@@ -279,6 +323,7 @@ export default function DynamicReportsPage() {
       academicYear,
       creditType,
       status,
+      appealStatus,
       startDate,
       endDate,
     ],
@@ -325,6 +370,8 @@ export default function DynamicReportsPage() {
           setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
         }
         setPreviewPage(1);
+        setNegativePage(1);
+        setAppealPage(1);
       } else {
         if (response.status === 404) {
           setReportData({ success: true, count: 0, data: [] });
@@ -354,7 +401,7 @@ export default function DynamicReportsPage() {
     // Deleted records are listed in the report but never add to points.
     const counted = data.filter((item) => item.status !== "deleted");
 
-    const totalPoints = R.sum(R.map((item) => Number(item.points) || 0, counted));
+    const totalPoints = R.sum(R.map((item) => Number(item.effectivePoints) || 0, counted));
     const count = data.length;
 
     const statusGroups = R.groupBy((item: any) => item.status || "unknown", data);
@@ -362,13 +409,13 @@ export default function DynamicReportsPage() {
 
     const positivePoints = R.pipe(
       R.filter((item: any) => item.type === "positive"),
-      R.map((item: any) => Number(item.points) || 0),
+      R.map((item: any) => Math.max(Number(item.effectivePoints) || 0, 0)),
       R.sum,
     )(counted);
 
     const negativePoints = R.pipe(
       R.filter((item: any) => item.type === "negative"),
-      R.map((item: any) => Math.abs(Number(item.points) || 0)),
+      R.map((item: any) => Math.abs(Math.min(Number(item.effectivePoints) || 0, 0))),
       R.sum,
     )(counted);
 
@@ -384,15 +431,20 @@ export default function DynamicReportsPage() {
     };
   }, [reportData, view]);
 
-  const handleDownload = async (format: "pdf" | "excel" | "html") => {
-    if (!reportData?.count || isLoading || invalidDateRange || isExporting) return;
+  const handleDownload = async (format: "pdf" | "excel" | "html", overall = false) => {
+    if ((!overall && (!reportData?.count || isLoading || invalidDateRange)) || isExporting) return;
     setIsExporting(true);
-    const params = reportParams();
+    const params = overall
+      ? new URLSearchParams({ view: "transactions", level: "overall", academicYear: "all" })
+      : reportParams();
     params.set("format", format);
     // The login token is sent in the Authorization header, never in the URL
     // (URLs end up in browser history and server logs).
     const previewTab = format === "html" ? window.open("", "_blank") : null;
-    toast({ title: "Report Generation", description: `Your ${format.toUpperCase()} report is being prepared.` });
+    toast({
+      title: "Report Generation",
+      description: `${overall ? "The combined all-year" : `Your ${format.toUpperCase()}`} report is being prepared.`,
+    });
     try {
       const res = await fetch(`${API_BASE_URL}/reports/download?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -408,7 +460,9 @@ export default function DynamicReportsPage() {
       } else {
         const link = document.createElement("a");
         link.href = url;
-        link.download = `FCS_Report_${level}_${academicYear === "all" ? "all_years" : academicYear}_${Date.now()}.${format === "excel" ? "xlsx" : "pdf"}`;
+        link.download = overall
+          ? `FCS_Overall_All_Years_${Date.now()}.xlsx`
+          : `FCS_Report_${level}_${academicYear === "all" ? "all_years" : academicYear}_${Date.now()}.${format === "excel" ? "xlsx" : "pdf"}`;
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -460,6 +514,7 @@ export default function DynamicReportsPage() {
     setAcademicYear("all");
     setCreditType("all");
     setStatus("all");
+    setAppealStatus("all");
     setStartDate("");
     setEndDate("");
     setPreviewPage(1);
@@ -655,7 +710,7 @@ export default function DynamicReportsPage() {
           </Card>
           <Card className="shadow-none border-border">
             <CardHeader className="pb-2">
-              <CardDescription className="text-caption font-bold">Avg Credit Velocity</CardDescription>
+              <CardDescription className="text-caption font-bold">Avg Effective Points</CardDescription>
               <CardTitle className="text-2xl font-bold tabular-nums">
                 {(computedSummary?.avgPoints || 0).toFixed(1)}
               </CardTitle>
@@ -776,7 +831,8 @@ export default function DynamicReportsPage() {
                     <th className="p-4 text-caption font-bold text-muted-foreground">Institutional Activity</th>
                     <th className="p-4 text-caption font-bold text-muted-foreground">Type</th>
                     <th className="p-4 text-caption font-bold text-muted-foreground">Status</th>
-                    <th className="p-4 text-caption font-bold text-muted-foreground text-right">Pts</th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground text-right">Recorded</th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground text-right">Effective</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
@@ -831,6 +887,9 @@ export default function DynamicReportsPage() {
                           ? `+${(row.points ?? 0).toLocaleString()}`
                           : (row.points ?? 0).toLocaleString()}
                       </td>
+                      <td className="p-4 text-right font-bold tabular-nums" title={row.impactReason || ""}>
+                        {(row.effectivePoints ?? 0).toLocaleString()}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -845,6 +904,204 @@ export default function DynamicReportsPage() {
             </p>
           </CardFooter>
         </Card>
+      </div>
+    );
+  };
+
+  const renderNegativeAndAppeals = () => {
+    if (!reportData?.negativeCredits?.length && !reportData?.appealHistory?.length) return null;
+    const negatives = reportData.negativeCredits || [];
+    const appeals = reportData.appealHistory || [];
+    const pageSize = 12;
+    const negativePages = Math.max(1, Math.ceil(negatives.length / pageSize));
+    const appealPages = Math.max(1, Math.ceil(appeals.length / pageSize));
+    const summary = reportData.appealSummary;
+    return (
+      <div className="space-y-6">
+        {summary && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <Card className="shadow-none">
+              <CardHeader className="pb-3">
+                <CardDescription>Negative records</CardDescription>
+                <CardTitle>{summary.negativeRecords.toLocaleString()}</CardTitle>
+              </CardHeader>
+            </Card>
+            <Card className="shadow-none">
+              <CardHeader className="pb-3">
+                <CardDescription>Recorded deductions</CardDescription>
+                <CardTitle>{summary.recordedDeduction.toLocaleString()}</CardTitle>
+              </CardHeader>
+            </Card>
+            <Card className="shadow-none">
+              <CardHeader className="pb-3">
+                <CardDescription>Effective deductions</CardDescription>
+                <CardTitle>{summary.effectiveDeduction.toLocaleString()}</CardTitle>
+              </CardHeader>
+            </Card>
+            <Card className="shadow-none">
+              <CardHeader className="pb-3">
+                <CardDescription>Accepted appeals</CardDescription>
+                <CardTitle>{summary.accepted.toLocaleString()}</CardTitle>
+              </CardHeader>
+            </Card>
+          </div>
+        )}
+        {negatives.length > 0 && (
+          <Card className="shadow-none border-border">
+            <CardHeader className="flex flex-row items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-base">Negative credits · Highest to lowest</CardTitle>
+                <CardDescription>
+                  Sorted by recorded deduction. Accepted appeals show zero effective deduction.
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <Button
+                  variant="outline"
+                  size="icon"
+                  disabled={negativePage <= 1}
+                  onClick={() => setNegativePage((page) => page - 1)}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <span>
+                  {negativePage}/{negativePages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  disabled={negativePage >= negativePages}
+                  onClick={() => setNegativePage((page) => page + 1)}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="overflow-x-auto p-0">
+              <table className="w-full min-w-[1120px] text-sm">
+                <thead className="bg-muted">
+                  <tr className="text-left">
+                    <th className="p-3">Faculty / college</th>
+                    <th className="p-3">Year / created</th>
+                    <th className="p-3">Credit</th>
+                    <th className="p-3 text-right">Recorded</th>
+                    <th className="p-3 text-right">Effective</th>
+                    <th className="p-3">Appeal</th>
+                    <th className="p-3">Reason / decision</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {negatives.slice((negativePage - 1) * pageSize, negativePage * pageSize).map((credit) => (
+                    <tr key={credit._id}>
+                      <td className="p-3 font-medium">
+                        {credit.facultySnapshot?.name || "Unknown"}
+                        <span className="block text-xs font-normal text-muted-foreground">
+                          {credit.facultySnapshot?.college || "Unspecified"} /{" "}
+                          {credit.facultySnapshot?.department || "Unspecified"}
+                        </span>
+                      </td>
+                      <td className="p-3">
+                        {credit.academicYear || "Unspecified"}
+                        <span className="block text-xs text-muted-foreground">
+                          {credit.createdAt?.slice(0, 10) || ""}
+                        </span>
+                      </td>
+                      <td className="p-3">{credit.title}</td>
+                      <td className="p-3 text-right tabular-nums font-semibold">
+                        {credit.originalDeduction.toLocaleString()}
+                      </td>
+                      <td className="p-3 text-right tabular-nums font-semibold">
+                        {credit.effectiveDeduction.toLocaleString()}
+                      </td>
+                      <td className="p-3 capitalize">
+                        {credit.appeal?.status || "None"}
+                        <span className="block text-xs text-muted-foreground">{credit.status}</span>
+                      </td>
+                      <td className="p-3 max-w-[300px] break-words">
+                        {credit.appeal?.reason || ""}
+                        {credit.appeal?.notes && (
+                          <span className="block text-xs text-muted-foreground">Decision: {credit.appeal.notes}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </CardContent>
+          </Card>
+        )}
+        {appeals.length > 0 && (
+          <Card className="shadow-none border-border">
+            <CardHeader className="flex flex-row items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-base">Appeal and decision history</CardTitle>
+                <CardDescription>Current appeals and earlier decisions, including accepted appeals.</CardDescription>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <Button
+                  variant="outline"
+                  size="icon"
+                  disabled={appealPage <= 1}
+                  onClick={() => setAppealPage((page) => page - 1)}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <span>
+                  {appealPage}/{appealPages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  disabled={appealPage >= appealPages}
+                  onClick={() => setAppealPage((page) => page + 1)}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="overflow-x-auto p-0">
+              <table className="w-full min-w-[1050px] text-sm">
+                <thead className="bg-muted">
+                  <tr className="text-left">
+                    <th className="p-3">Faculty / year</th>
+                    <th className="p-3">Credit</th>
+                    <th className="p-3">Entry</th>
+                    <th className="p-3">Decision</th>
+                    <th className="p-3">Appeal reason</th>
+                    <th className="p-3">Decision notes</th>
+                    <th className="p-3">Filed / decided</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {appeals.slice((appealPage - 1) * pageSize, appealPage * pageSize).map((appeal) => (
+                    <tr key={`${appeal.creditId}-${appeal.source}-${appeal.sequence}`}>
+                      <td className="p-3 font-medium">
+                        {appeal.facultyName}
+                        <span className="block text-xs font-normal text-muted-foreground">{appeal.academicYear}</span>
+                      </td>
+                      <td className="p-3">{appeal.creditTitle}</td>
+                      <td className="p-3">
+                        {appeal.source} #{appeal.sequence}
+                      </td>
+                      <td className="p-3 capitalize">
+                        <Badge variant="outline">{appeal.status}</Badge>
+                      </td>
+                      <td className="p-3 max-w-[220px] break-words">{appeal.reason}</td>
+                      <td className="p-3 max-w-[220px] break-words">
+                        {appeal.decisionNotes || "—"}
+                        <span className="block text-xs text-muted-foreground">{appeal.reviewedBy}</span>
+                      </td>
+                      <td className="p-3 text-xs">
+                        {appeal.filedAt?.slice(0, 10) || ""}
+                        <span className="block text-muted-foreground">{appeal.decidedAt?.slice(0, 10) || ""}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </CardContent>
+          </Card>
+        )}
       </div>
     );
   };
@@ -905,9 +1162,13 @@ export default function DynamicReportsPage() {
             Generate high-fidelity performance reports and aggregations.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" className="font-semibold h-10" onClick={showOverallReport}>
             <LayoutDashboard className="h-4 w-4 mr-2" /> Overall Report
+          </Button>
+          <Button className="font-semibold h-10" onClick={() => handleDownload("excel", true)} disabled={isExporting}>
+            {isExporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileDown className="h-4 w-4 mr-2" />}
+            Combined All-Year Excel
           </Button>
           <Button
             variant="outline"
@@ -1168,6 +1429,27 @@ export default function DynamicReportsPage() {
               </div>
 
               <div className="space-y-2">
+                <label className="text-caption font-bold text-muted-foreground">Appeal status</label>
+                <Select value={appealStatus} onValueChange={(value) => setAppealStatus(value as typeof appealStatus)}>
+                  <SelectTrigger aria-label="Appeal status" className="bg-muted border-none h-10">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="z-[200]">
+                    <SelectItem value="all">All appeals and credits</SelectItem>
+                    <SelectItem value="any">Credits with an appeal</SelectItem>
+                    <SelectItem value="accepted">Accepted appeals</SelectItem>
+                    <SelectItem value="pending">Pending appeals</SelectItem>
+                    <SelectItem value="rejected">Rejected appeals</SelectItem>
+                    <SelectItem value="withdrawn">Withdrawn appeals</SelectItem>
+                    <SelectItem value="none">Credits without an appeal</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  Filter by the current appeal decision. The Excel export includes earlier decision history.
+                </p>
+              </div>
+
+              <div className="space-y-2">
                 <label className="text-caption font-bold text-muted-foreground">Date range</label>
                 <div className="grid grid-cols-1 gap-2">
                   <label className="text-xs text-muted-foreground">From</label>
@@ -1212,6 +1494,7 @@ export default function DynamicReportsPage() {
             </p>
           </div>
           {renderPreview()}
+          {!isLoading && renderNegativeAndAppeals()}
           {!isLoading && reportData?.yearBreakdown?.length ? (
             <Card className="shadow-none border-border">
               <CardHeader>
