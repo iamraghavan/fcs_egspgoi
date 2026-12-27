@@ -5,7 +5,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CalendarRange } from "lucide-react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ALL_YEARS, academicYearOptions, getCurrentAcademicYear, isAcademicYear } from "@/lib/academic-year";
-import { ALL_YEARS_PATHS } from "./nav-config";
+import { ALL_YEARS_PATHS, PAGE_YEAR_FILTER_PATHS } from "./nav-config";
 import { useApplicationSettings } from "@/lib/application-settings";
 
 const STORAGE_KEY = "shell.academicYear";
@@ -78,6 +78,10 @@ export function useAcademicYear(): Ctx {
 
 export function AcademicYearSwitcher({ className }: { className?: string }) {
   const { year, setYear, options, allowAll } = useAcademicYear();
+  const pathname = usePathname();
+  // A page-level filter wins; showing a second, unused year here made reports look current-year only.
+  if (PAGE_YEAR_FILTER_PATHS.includes(pathname))
+    return <p className="px-1 text-caption text-muted-foreground">Chosen in this page&apos;s filters</p>;
   return (
     <Select value={year} onValueChange={setYear}>
       <SelectTrigger aria-label="Academic year" className={className}>

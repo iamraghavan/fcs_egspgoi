@@ -267,6 +267,9 @@ export const ROLE_LABEL: Record<Role, string> = { faculty: "Faculty", oa: "Offic
 /** Pages whose data supports "All years" in the academic-year switcher. */
 export const ALL_YEARS_PATHS = [`${D}/good-works`];
 
+/** Pages with their own academic-year filter; the workspace switcher is not used there. */
+export const PAGE_YEAR_FILTER_PATHS = [`${D}/admin/reports`];
+
 /** Longest-prefix match: which rail item owns this path. */
 export function activeRailItem(role: Role, pathname: string): RailItem | undefined {
   let best: RailItem | undefined;

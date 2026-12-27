@@ -40,9 +40,23 @@ import {
   Trophy,
   ArrowUp,
   ArrowDown,
+  ChevronDown,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Label } from "@/components/ui/label";
 import { format, parseISO } from "date-fns";
 import { cn } from "@/lib/utils";
 import * as R from "ramda";
@@ -66,14 +80,48 @@ type ReportSummary = {
 };
 
 type RankingItem = {
+  faculty: string;
+  rank: number;
   name: string;
   facultyID: string;
+  college: string;
   department: string;
   positive: number;
   negative: number;
   total: number;
   count: number;
+  records: number;
+  pendingPositive: number;
+  pendingAppeals: number;
+  acceptedAppeals: number;
 };
+
+type RankingSummary = {
+  faculty: number;
+  withScore: number;
+  withoutCredits: number;
+  average: number;
+  highest: number;
+  lowest: number;
+  pendingPositive: number;
+  pendingAppeals: number;
+};
+
+type ExportFormat = "excel" | "pdf" | "html";
+type ExportSection = "breakdowns" | "records" | "negatives" | "appeals" | "audit";
+const EXPORT_SECTIONS: { id: ExportSection; label: string; hint: string; ranking?: boolean; transactions?: boolean }[] =
+  [
+    { id: "records", label: "Credit records", hint: "Every credit row that matches the filters", transactions: true },
+    { id: "breakdowns", label: "Year, college and department summaries", hint: "Totals per group" },
+    { id: "negatives", label: "Negative credits", hint: "Recorded and effective deductions" },
+    { id: "appeals", label: "Appeal history", hint: "Current and earlier appeal decisions" },
+    {
+      id: "audit",
+      label: "Score calculation sheets",
+      hint: "Per-credit workings behind each rank (Excel)",
+      ranking: true,
+    },
+  ];
 
 type ReportData = {
   success: boolean;
@@ -128,6 +176,7 @@ type ReportData = {
     pending: number;
     withdrawn: number;
   };
+  rankingSummary?: RankingSummary;
   data: any[];
 };
 
@@ -135,6 +184,17 @@ function canonicalAcademicYear(value: string) {
   return value.replace(/^(\d{4})-(\d{2})$/, (_, start, end) =>
     String(Number(start) + 1).slice(-2) === end ? `${start}-${Number(start) + 1}` : `${start}-${end}`,
   );
+}
+
+/** "2025-2026" → "2025-26", the way the rest of the app writes years. */
+function shortYear(value: string) {
+  return value.replace(/^(\d{4})-\d{2}(\d{2})$/, "$1-$2");
+}
+
+/** Filename from the server's Content-Disposition header, if it sent one. */
+function downloadName(response: Response, fallback: string) {
+  const match = /filename="?([^";]+)"?/i.exec(response.headers.get("Content-Disposition") || "");
+  return match?.[1] || fallback;
 }
 
 export default function DynamicReportsPage() {
@@ -153,8 +213,18 @@ export default function DynamicReportsPage() {
   const [collegeName, setCollegeName] = useState("all");
   const [departmentName, setDepartmentName] = useState("all");
   const [facultyId, setFacultyId] = useState("");
-  const [academicYear, setAcademicYear] = useState("all");
+  // Empty = all academic years.
+  const [academicYears, setAcademicYears] = useState<string[]>([]);
+  const academicYear = academicYears.length ? academicYears.join(",") : "all";
+  const yearLabel = academicYears.length ? academicYears.map(shortYear).join(", ") : "All academic years";
   const [availableYears, setAvailableYears] = useState<string[]>([]);
+  const [rankingTop, setRankingTop] = useState("all");
+  const [minActivities, setMinActivities] = useState("");
+  const [includeZero, setIncludeZero] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("excel");
+  const [exportYears, setExportYears] = useState<"filters" | "all">("filters");
+  const [exportSections, setExportSections] = useState<ExportSection[]>(EXPORT_SECTIONS.map((section) => section.id));
   const [isYearsLoading, setIsYearsLoading] = useState(true);
   const [creditType, setCreditType] = useState<"all" | "positive" | "negative">("all");
   const [status, setStatus] = useState<"all" | "approved" | "pending" | "rejected" | "appealed" | "deleted">("all");
@@ -310,8 +380,14 @@ export default function DynamicReportsPage() {
         ...(appealStatus !== "all" && { appealStatus }),
         ...(startDate && { startDate }),
         ...(endDate && { endDate }),
+        ...(view === "ranking" && rankingTop !== "all" && { top: rankingTop }),
+        ...(view === "ranking" && Number(minActivities) > 0 && { minActivities: String(Number(minActivities)) }),
+        ...(view === "ranking" && includeZero && { includeZero: "true" }),
       }),
     [
+      rankingTop,
+      minActivities,
+      includeZero,
       view,
       level,
       sortBy,
@@ -329,69 +405,80 @@ export default function DynamicReportsPage() {
     ],
   );
 
-  const fetchReportPreview = useCallback(async () => {
-    if (!token) return;
-    if (invalidDateRange) {
-      setReportData(null);
-      setIsLoading(false);
-      return;
-    }
-
-    setIsLoading(true);
-    const params = reportParams();
-
-    try {
-      const response = await fetch(`${API_BASE_URL}/reports?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await response.json();
-      if (data.success) {
-        setReportData(data);
-        if (view === "transactions" && institutionId === "all" && collegeName === "all") {
-          setObservedColleges((previous) => {
-            const next = { ...previous };
-            for (const credit of data.data || []) {
-              const college = credit.facultySnapshot?.college;
-              const department = credit.facultySnapshot?.department;
-              if (!college) continue;
-              next[college] = [...new Set([...(next[college] || []), ...(department ? [department] : [])])];
-            }
-            return next;
-          });
-        }
-        if (academicYear === "all") {
-          const years = (data.yearBreakdown || data.data || [])
-            .map((row: { academicYear?: string }) => row.academicYear)
-            .filter(
-              (year: string | undefined): year is string =>
-                Boolean(year) && year !== "Unspecified" && year !== "Unknown",
-            )
-            .map(canonicalAcademicYear);
-          setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
-        }
-        setPreviewPage(1);
-        setNegativePage(1);
-        setAppealPage(1);
-      } else {
-        if (response.status === 404) {
-          setReportData({ success: true, count: 0, data: [] });
-        } else {
-          throw new Error(data.message || "Failed to fetch report preview");
-        }
+  const fetchReportPreview = useCallback(
+    async (signal: AbortSignal) => {
+      if (!token) return;
+      if (invalidDateRange) {
+        setReportData(null);
+        setIsLoading(false);
+        return;
       }
-    } catch (error: any) {
-      showAlert("Report Error", error.message);
-      setReportData(null);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [reportParams, academicYear, view, institutionId, collegeName, token, invalidDateRange, showAlert]);
+
+      setIsLoading(true);
+      const params = reportParams();
+
+      try {
+        const response = await fetch(`${API_BASE_URL}/reports?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal,
+        });
+        const data = await response.json();
+        if (signal.aborted) return;
+        if (data.success) {
+          setReportData(data);
+          if (view === "transactions" && institutionId === "all" && collegeName === "all") {
+            setObservedColleges((previous) => {
+              const next = { ...previous };
+              for (const credit of data.data || []) {
+                const college = credit.facultySnapshot?.college;
+                const department = credit.facultySnapshot?.department;
+                if (!college) continue;
+                next[college] = [...new Set([...(next[college] || []), ...(department ? [department] : [])])];
+              }
+              return next;
+            });
+          }
+          if (academicYear === "all") {
+            const years = (data.yearBreakdown || data.data || [])
+              .map((row: { academicYear?: string }) => row.academicYear)
+              .filter(
+                (year: string | undefined): year is string =>
+                  Boolean(year) && year !== "Unspecified" && year !== "Unknown",
+              )
+              .map(canonicalAcademicYear);
+            setAvailableYears((previous) => [...new Set([...previous, ...years])].sort().reverse());
+          }
+          setPreviewPage(1);
+          setNegativePage(1);
+          setAppealPage(1);
+        } else {
+          if (response.status === 404) {
+            setReportData({ success: true, count: 0, data: [] });
+          } else {
+            throw new Error(data.message || "Failed to fetch report preview");
+          }
+        }
+      } catch (error: any) {
+        // A newer filter change cancelled this request; its result must not replace the newer one.
+        if (signal.aborted) return;
+        showAlert("Report Error", error.message);
+        setReportData(null);
+      } finally {
+        if (!signal.aborted) setIsLoading(false);
+      }
+    },
+    [reportParams, academicYear, view, institutionId, collegeName, token, invalidDateRange, showAlert],
+  );
 
   useEffect(() => {
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      fetchReportPreview();
+      fetchReportPreview(controller.signal);
     }, 500);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [fetchReportPreview]);
 
   const computedSummary = useMemo((): ReportSummary | null => {
@@ -431,19 +518,31 @@ export default function DynamicReportsPage() {
     };
   }, [reportData, view]);
 
-  const handleDownload = async (format: "pdf" | "excel" | "html", overall = false) => {
-    if ((!overall && (!reportData?.count || isLoading || invalidDateRange)) || isExporting) return;
+  const exportableSections = EXPORT_SECTIONS.filter((section) =>
+    view === "ranking" ? !section.transactions : !section.ranking,
+  );
+
+  /**
+   * Exports exactly what the filters select. `allYears` keeps every other filter
+   * but widens the academic year to all recorded years.
+   */
+  const handleDownload = async (format: ExportFormat, { allYears = false } = {}) => {
+    if (invalidDateRange || isExporting) return;
+    if (!allYears && (!reportData?.count || isLoading)) return;
     setIsExporting(true);
-    const params = overall
-      ? new URLSearchParams({ view: "transactions", level: "overall", academicYear: "all" })
-      : reportParams();
+    const params = reportParams();
+    if (allYears) params.delete("academicYear");
+    const sections = exportSections.filter((id) => exportableSections.some((section) => section.id === id));
+    if (sections.length < exportableSections.length) params.set("sections", sections.join(",") || "none");
     params.set("format", format);
     // The login token is sent in the Authorization header, never in the URL
     // (URLs end up in browser history and server logs).
     const previewTab = format === "html" ? window.open("", "_blank") : null;
     toast({
       title: "Report Generation",
-      description: `${overall ? "The combined all-year" : `Your ${format.toUpperCase()}`} report is being prepared.`,
+      description: `Your ${format.toUpperCase()} ${view === "ranking" ? "faculty ranking" : "report"} for ${
+        allYears ? "all academic years" : yearLabel
+      } is being prepared.`,
     });
     try {
       const res = await fetch(`${API_BASE_URL}/reports/download?${params.toString()}`, {
@@ -460,14 +559,17 @@ export default function DynamicReportsPage() {
       } else {
         const link = document.createElement("a");
         link.href = url;
-        link.download = overall
-          ? `FCS_Overall_All_Years_${Date.now()}.xlsx`
-          : `FCS_Report_${level}_${academicYear === "all" ? "all_years" : academicYear}_${Date.now()}.${format === "excel" ? "xlsx" : "pdf"}`;
+        const years = allYears || !academicYears.length ? "All_Years" : academicYears.map(shortYear).join("_");
+        link.download = downloadName(
+          res,
+          `FCS_${view === "ranking" ? "Ranking" : "Report"}_${level}_${years}_${Date.now()}.${format === "excel" ? "xlsx" : "pdf"}`,
+        );
         document.body.appendChild(link);
         link.click();
         link.remove();
       }
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setExportOpen(false);
     } catch (e: any) {
       previewTab?.close();
       showAlert("Download Failed", e.message);
@@ -511,12 +613,15 @@ export default function DynamicReportsPage() {
     setDepartmentName("all");
     setFacultyId("");
     setFacultyQuery("");
-    setAcademicYear("all");
+    setAcademicYears([]);
     setCreditType("all");
     setStatus("all");
     setAppealStatus("all");
     setStartDate("");
     setEndDate("");
+    setRankingTop("all");
+    setMinActivities("");
+    setIncludeZero(false);
     setPreviewPage(1);
   };
 
@@ -548,134 +653,172 @@ export default function DynamicReportsPage() {
     if (!reportData || !Array.isArray(reportData.data)) return null;
 
     const data: RankingItem[] = reportData.data;
+    const summary = reportData.rankingSummary;
     const totalRecords = data.length;
     const totalPages = Math.ceil(totalRecords / previewLimit);
     const paginatedData = data.slice((previewPage - 1) * previewLimit, previewPage * previewLimit);
 
     return (
-      <Card className="animate-in fade-in slide-in-from-bottom-4 duration-500 shadow-none border-border ">
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 border-b bg-muted/30">
-          <div>
-            <CardTitle className="text-base font-semibold flex items-center gap-2">
-              <Trophy className="h-4 w-4 text-primary" />
-              Faculty Rankings
-            </CardTitle>
-            <CardDescription className="text-xs">Aggregated credit summary per faculty associate.</CardDescription>
+      <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+        {summary && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            {[
+              ["Ranked faculty", summary.faculty, `${summary.withoutCredits} without a score`],
+              ["Average net score", summary.average, `Highest ${summary.highest} · Lowest ${summary.lowest}`],
+              ["Awaiting approval", summary.pendingPositive, "Positive points not yet counted"],
+              ["Under appeal", summary.pendingAppeals, "Deductions still counted until decided"],
+            ].map(([label, value, hint]) => (
+              <Card key={label} className="shadow-none border-border">
+                <CardHeader className="pb-3">
+                  <CardDescription className="text-caption font-bold">{label}</CardDescription>
+                  <CardTitle className="text-2xl font-bold tabular-nums">{Number(value).toLocaleString()}</CardTitle>
+                  <p className="text-xs text-muted-foreground">{hint}</p>
+                </CardHeader>
+              </Card>
+            ))}
           </div>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="icon"
-              className="h-8 w-8 "
-              disabled={previewPage === 1}
-              onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </Button>
-            <span className="text-caption font-bold px-2 tabular-nums">
-              Page {previewPage} of {totalPages || 1}
-            </span>
-            <Button
-              variant="outline"
-              size="icon"
-              className="h-8 w-8 "
-              disabled={previewPage >= totalPages}
-              onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
-            >
-              <ChevronRight className="h-4 w-4" />
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="p-0">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-muted border-b">
-                <tr className="text-left">
-                  <th className="p-4 text-caption font-bold text-muted-foreground">Faculty Associate</th>
-                  <th className="p-4 text-caption font-bold text-muted-foreground">Department</th>
-                  <th
-                    className="p-4 text-caption font-bold text-muted-foreground text-right cursor-pointer hover:bg-border transition-colors"
-                    onClick={() => handleSortRanking("positive")}
-                  >
-                    <div className="flex items-center justify-end gap-1">
-                      Positive (+){" "}
-                      {sortBy === "positive" &&
-                        (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
-                    </div>
-                  </th>
-                  <th
-                    className="p-4 text-caption font-bold text-muted-foreground text-right cursor-pointer hover:bg-border transition-colors"
-                    onClick={() => handleSortRanking("negative")}
-                  >
-                    <div className="flex items-center justify-end gap-1">
-                      Negative (-){" "}
-                      {sortBy === "negative" &&
-                        (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
-                    </div>
-                  </th>
-                  <th
-                    className="p-4 text-caption font-bold text-muted-foreground text-right cursor-pointer hover:bg-border transition-colors"
-                    onClick={() => handleSortRanking("total")}
-                  >
-                    <div className="flex items-center justify-end gap-1 text-primary">
-                      Net Total{" "}
-                      {sortBy === "total" &&
-                        (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
-                    </div>
-                  </th>
-                  <th
-                    className="p-4 text-caption font-bold text-muted-foreground text-center cursor-pointer hover:bg-border transition-colors"
-                    onClick={() => handleSortRanking("count")}
-                  >
-                    <div className="flex items-center justify-center gap-1">
-                      Activities{" "}
-                      {sortBy === "count" &&
-                        (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
-                    </div>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {paginatedData.map((row, i) => (
-                  <tr key={i} className="hover:bg-muted/50 transition-colors">
-                    <td className="p-4">
-                      <div className="font-bold text-foreground">{row.name}</div>
-                      <div className="text-caption text-muted-foreground font-mono uppercase">{row.facultyID}</div>
-                    </td>
-                    <td className="p-4 text-body text-foreground-2">{row.department}</td>
-                    <td className="p-4 text-right font-bold text-success-text tabular-nums">
-                      +{(row.positive ?? 0).toLocaleString()}
-                    </td>
-                    <td className="p-4 text-right font-bold text-danger-text tabular-nums">
-                      -{Math.abs(row.negative ?? 0).toLocaleString()}
-                    </td>
-                    <td className="p-4 text-right">
-                      <Badge
-                        className={cn(
-                          "font-bold tabular-nums min-w-[40px] justify-center",
-                          (row.total ?? 0) >= 0
-                            ? "bg-success-bg text-success-text border-success/40"
-                            : "bg-danger-bg text-danger-text border-danger/40",
-                        )}
-                      >
-                        {(row.total ?? 0).toLocaleString()}
-                      </Badge>
-                    </td>
-                    <td className="p-4 text-center tabular-nums text-muted-foreground font-medium">
-                      {(row.count ?? 0).toLocaleString()}
-                    </td>
+        )}
+        <Card className="shadow-none border-border ">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 border-b bg-muted/30">
+            <div>
+              <CardTitle className="text-base font-semibold flex items-center gap-2">
+                <Trophy className="h-4 w-4 text-primary" />
+                Faculty Rankings
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Net score = approved positive points − effective deductions. Ties share a rank.
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="icon"
+                className="h-8 w-8 "
+                disabled={previewPage === 1}
+                onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+              <span className="text-caption font-bold px-2 tabular-nums">
+                Page {previewPage} of {totalPages || 1}
+              </span>
+              <Button
+                variant="outline"
+                size="icon"
+                className="h-8 w-8 "
+                disabled={previewPage >= totalPages}
+                onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
+              >
+                <ChevronRight className="h-4 w-4" />
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="p-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-muted border-b">
+                  <tr className="text-left">
+                    <th className="p-4 text-caption font-bold text-muted-foreground text-center">Rank</th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground">Faculty Associate</th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground">College / Department</th>
+                    <th
+                      className="p-4 text-caption font-bold text-muted-foreground text-right cursor-pointer hover:bg-border transition-colors"
+                      onClick={() => handleSortRanking("positive")}
+                    >
+                      <div className="flex items-center justify-end gap-1">
+                        Positive (+){" "}
+                        {sortBy === "positive" &&
+                          (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                      </div>
+                    </th>
+                    <th
+                      className="p-4 text-caption font-bold text-muted-foreground text-right cursor-pointer hover:bg-border transition-colors"
+                      onClick={() => handleSortRanking("negative")}
+                    >
+                      <div className="flex items-center justify-end gap-1">
+                        Negative (-){" "}
+                        {sortBy === "negative" &&
+                          (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                      </div>
+                    </th>
+                    <th
+                      className="p-4 text-caption font-bold text-muted-foreground text-right cursor-pointer hover:bg-border transition-colors"
+                      onClick={() => handleSortRanking("total")}
+                    >
+                      <div className="flex items-center justify-end gap-1 text-primary">
+                        Net Total{" "}
+                        {sortBy === "total" &&
+                          (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                      </div>
+                    </th>
+                    <th
+                      className="p-4 text-caption font-bold text-muted-foreground text-center cursor-pointer hover:bg-border transition-colors"
+                      onClick={() => handleSortRanking("count")}
+                    >
+                      <div className="flex items-center justify-center gap-1">
+                        Scoring activities{" "}
+                        {sortBy === "count" &&
+                          (order === "desc" ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                      </div>
+                    </th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground text-right">Awaiting approval</th>
+                    <th className="p-4 text-caption font-bold text-muted-foreground text-right">Under appeal</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </CardContent>
-        <CardFooter className="py-3 bg-muted/30 border-t">
-          <p className="text-caption text-muted-foreground font-bold text-center w-full">
-            Displaying {totalRecords.toLocaleString()} faculty records identified.
-          </p>
-        </CardFooter>
-      </Card>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {paginatedData.map((row) => (
+                    <tr key={row.faculty} className="hover:bg-muted/50 transition-colors">
+                      <td className="p-4 text-center font-bold tabular-nums">{row.rank}</td>
+                      <td className="p-4">
+                        <div className="font-bold text-foreground">{row.name}</div>
+                        <div className="text-caption text-muted-foreground font-mono uppercase">{row.facultyID}</div>
+                      </td>
+                      <td className="p-4 text-body text-foreground-2">
+                        {row.college}
+                        <span className="block text-caption text-muted-foreground">{row.department}</span>
+                      </td>
+                      <td className="p-4 text-right font-bold text-success-text tabular-nums">
+                        +{(row.positive ?? 0).toLocaleString()}
+                      </td>
+                      <td className="p-4 text-right font-bold text-danger-text tabular-nums">
+                        -{Math.abs(row.negative ?? 0).toLocaleString()}
+                      </td>
+                      <td className="p-4 text-right">
+                        <Badge
+                          className={cn(
+                            "font-bold tabular-nums min-w-[40px] justify-center",
+                            (row.total ?? 0) >= 0
+                              ? "bg-success-bg text-success-text border-success/40"
+                              : "bg-danger-bg text-danger-text border-danger/40",
+                          )}
+                        >
+                          {(row.total ?? 0).toLocaleString()}
+                        </Badge>
+                      </td>
+                      <td className="p-4 text-center tabular-nums text-muted-foreground font-medium">
+                        {(row.count ?? 0).toLocaleString()}
+                        <span className="block text-caption">of {(row.records ?? 0).toLocaleString()} records</span>
+                      </td>
+                      <td className="p-4 text-right tabular-nums text-muted-foreground">
+                        {(row.pendingPositive ?? 0).toLocaleString()}
+                      </td>
+                      <td className="p-4 text-right tabular-nums text-muted-foreground">
+                        {(row.pendingAppeals ?? 0).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+          <CardFooter className="py-3 bg-muted/30 border-t">
+            <p className="text-caption text-muted-foreground font-bold text-center w-full">
+              {totalRecords.toLocaleString()} faculty ranked
+              {rankingTop !== "all" ? ` · top ${rankingTop} ranks (tied faculty share a rank)` : ""}.
+            </p>
+          </CardFooter>
+        </Card>
+      </div>
     );
   };
 
@@ -1166,10 +1309,6 @@ export default function DynamicReportsPage() {
           <Button variant="outline" className="font-semibold h-10" onClick={showOverallReport}>
             <LayoutDashboard className="h-4 w-4 mr-2" /> Overall Report
           </Button>
-          <Button className="font-semibold h-10" onClick={() => handleDownload("excel", true)} disabled={isExporting}>
-            {isExporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileDown className="h-4 w-4 mr-2" />}
-            Combined All-Year Excel
-          </Button>
           <Button
             variant="outline"
             className="font-semibold h-10 px-6"
@@ -1179,23 +1318,129 @@ export default function DynamicReportsPage() {
             {isSharing ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Share2 className="h-4 w-4 mr-2" />}
             Share Report
           </Button>
-          <Select value="" onValueChange={(v) => handleDownload(v as "pdf" | "excel" | "html")}>
-            <SelectTrigger
-              aria-label="Export report"
-              disabled={!reportData?.count || isLoading || invalidDateRange || isExporting}
-              className="w-[160px] bg-primary text-primary-foreground border-none h-10 font-bold text-caption focus:ring-0"
-            >
-              {isExporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileDown className="h-4 w-4 mr-2" />}
-              <SelectValue placeholder={isExporting ? "Preparing..." : "Export Audit"} />
-            </SelectTrigger>
-            <SelectContent className="z-[200]">
-              <SelectItem value="pdf">Portable PDF</SelectItem>
-              <SelectItem value="excel">Excel Spreadsheet</SelectItem>
-              <SelectItem value="html">Interactive Web</SelectItem>
-            </SelectContent>
-          </Select>
+          <Button
+            className="font-semibold h-10 px-6"
+            onClick={() => setExportOpen(true)}
+            disabled={invalidDateRange || isExporting}
+          >
+            {isExporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileDown className="h-4 w-4 mr-2" />}
+            {isExporting ? "Preparing..." : "Export"}
+          </Button>
         </div>
       </header>
+
+      <Dialog open={exportOpen} onOpenChange={(open) => !isExporting && setExportOpen(open)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Export {view === "ranking" ? "faculty ranking" : "credit report"}</DialogTitle>
+            <DialogDescription>
+              The file uses the filters you chose on this page. Pick the years, format and what to include.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-5">
+            <div className="rounded-md border bg-muted/40 p-3 text-xs space-y-1">
+              <p>
+                <span className="font-semibold">Scope:</span> {scopeLabel}
+              </p>
+              <p>
+                <span className="font-semibold">Filters:</span>{" "}
+                {[
+                  creditType !== "all" && `Type ${creditType}`,
+                  status !== "all" && `Status ${status}`,
+                  appealStatus !== "all" && `Appeal ${appealStatus}`,
+                  (startDate || endDate) && `Dates ${startDate || "earliest"} to ${endDate || "latest"}`,
+                  view === "ranking" && rankingTop !== "all" && `Top ${rankingTop}`,
+                  view === "ranking" && Number(minActivities) > 0 && `Min ${minActivities} scoring activities`,
+                  view === "ranking" && includeZero && "Includes faculty with no credits",
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "None"}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="font-semibold">Academic years</Label>
+              <RadioGroup value={exportYears} onValueChange={(value) => setExportYears(value as typeof exportYears)}>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="filters" id="export-years-filters" />
+                  <Label htmlFor="export-years-filters" className="font-normal">
+                    Selected years: {yearLabel}
+                    {reportData?.count !== undefined && !isLoading && (
+                      <span className="text-muted-foreground"> ({reportData.count.toLocaleString()} rows)</span>
+                    )}
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="all" id="export-years-all" />
+                  <Label htmlFor="export-years-all" className="font-normal">
+                    All academic years (keeps the other filters)
+                  </Label>
+                </div>
+              </RadioGroup>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="font-semibold">Format</Label>
+              <RadioGroup
+                value={exportFormat}
+                onValueChange={(value) => setExportFormat(value as ExportFormat)}
+                className="grid grid-cols-3 gap-2"
+              >
+                {(
+                  [
+                    ["excel", "Excel"],
+                    ["pdf", "PDF"],
+                    ["html", "Web page"],
+                  ] as const
+                ).map(([value, label]) => (
+                  <div key={value} className="flex items-center gap-2 rounded-md border p-2">
+                    <RadioGroupItem value={value} id={`export-format-${value}`} />
+                    <Label htmlFor={`export-format-${value}`} className="font-normal">
+                      {label}
+                    </Label>
+                  </div>
+                ))}
+              </RadioGroup>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="font-semibold">Include</Label>
+              <p className="text-xs text-muted-foreground">
+                The summary and the {view === "ranking" ? "ranking table" : "verification page"} are always included.
+              </p>
+              {exportableSections.map((section) => (
+                <div key={section.id} className="flex items-start gap-2">
+                  <Checkbox
+                    id={`export-section-${section.id}`}
+                    checked={exportSections.includes(section.id)}
+                    onCheckedChange={(checked) =>
+                      setExportSections((previous) =>
+                        checked ? [...new Set([...previous, section.id])] : previous.filter((id) => id !== section.id),
+                      )
+                    }
+                  />
+                  <Label htmlFor={`export-section-${section.id}`} className="font-normal leading-tight">
+                    {section.label}
+                    <span className="block text-xs text-muted-foreground">{section.hint}</span>
+                  </Label>
+                </div>
+              ))}
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setExportOpen(false)} disabled={isExporting}>
+              Cancel
+            </Button>
+            <Button
+              onClick={() => handleDownload(exportFormat, { allYears: exportYears === "all" })}
+              disabled={isExporting || (exportYears === "filters" && (!reportData?.count || isLoading))}
+            >
+              {isExporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileDown className="h-4 w-4 mr-2" />}
+              Download
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
         <aside className="lg:col-span-1 space-y-6">
@@ -1375,26 +1620,139 @@ export default function DynamicReportsPage() {
 
               <div className="space-y-2">
                 <label className="text-caption font-bold text-muted-foreground">Academic Cycle</label>
-                <Select value={academicYear} onValueChange={setAcademicYear}>
-                  <SelectTrigger className="bg-muted border-none h-11">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent className="z-[200]">
-                    <SelectItem value="all">All academic years (overall)</SelectItem>
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button
+                      variant="outline"
+                      role="combobox"
+                      aria-label="Academic years"
+                      className="w-full justify-between bg-muted border-none h-11 font-normal"
+                    >
+                      <span className="truncate">
+                        {academicYears.length ? `Academic Year ${yearLabel}` : "All academic years (overall)"}
+                      </span>
+                      <ChevronDown className="h-4 w-4 opacity-50" />
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="z-[200] w-64 p-2" align="start">
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={!academicYears.length}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted"
+                      onClick={() => setAcademicYears([])}
+                    >
+                      <Checkbox checked={!academicYears.length} tabIndex={-1} aria-hidden="true" />
+                      All academic years (overall)
+                    </button>
+                    <Separator className="my-1" />
                     {availableYears.map((year) => (
-                      <SelectItem key={year} value={year}>
-                        Academic Year {year}
-                      </SelectItem>
+                      <button
+                        key={year}
+                        type="button"
+                        role="option"
+                        aria-selected={academicYears.includes(year)}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted"
+                        onClick={() =>
+                          setAcademicYears((previous) =>
+                            (previous.includes(year) ? previous.filter((item) => item !== year) : [...previous, year])
+                              .sort()
+                              .reverse(),
+                          )
+                        }
+                      >
+                        <Checkbox checked={academicYears.includes(year)} tabIndex={-1} aria-hidden="true" />
+                        Academic Year {shortYear(year)}
+                      </button>
                     ))}
                     {isYearsLoading && (
                       <p className="px-2 py-1.5 text-xs text-muted-foreground">Loading academic years...</p>
                     )}
-                  </SelectContent>
-                </Select>
+                  </PopoverContent>
+                </Popover>
                 <p className="text-caption text-muted-foreground">
-                  Includes every recorded year. Use Overall Report above to clear all other filters.
+                  Pick one or more years, or leave all years. Use Overall Report above to clear every filter.
                 </p>
               </div>
+
+              {view === "ranking" && (
+                <div className="space-y-4 rounded-md border border-primary/20 bg-primary/5 p-3">
+                  <p className="text-caption font-bold text-primary flex items-center gap-2">
+                    <Trophy className="h-4 w-4" /> Ranking options
+                  </p>
+                  <div className="space-y-2">
+                    <label className="text-caption font-bold text-muted-foreground">Rank by</label>
+                    <Select value={sortBy} onValueChange={(value) => setSortBy(value as typeof sortBy)}>
+                      <SelectTrigger aria-label="Rank by" className="bg-background border-none h-10">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className="z-[200]">
+                        <SelectItem value="total">Net score</SelectItem>
+                        <SelectItem value="positive">Approved positive points</SelectItem>
+                        <SelectItem value="negative">Deductions</SelectItem>
+                        <SelectItem value="count">Scoring activities</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-2">
+                      <label className="text-caption font-bold text-muted-foreground">Order</label>
+                      <Select value={order} onValueChange={(value) => setOrder(value as typeof order)}>
+                        <SelectTrigger aria-label="Order" className="bg-background border-none h-10">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent className="z-[200]">
+                          <SelectItem value="desc">Highest first</SelectItem>
+                          <SelectItem value="asc">Lowest first</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-caption font-bold text-muted-foreground">Show</label>
+                      <Select value={rankingTop} onValueChange={setRankingTop}>
+                        <SelectTrigger aria-label="Show top ranks" className="bg-background border-none h-10">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent className="z-[200]">
+                          <SelectItem value="all">All ranks</SelectItem>
+                          {["10", "25", "50", "100"].map((top) => (
+                            <SelectItem key={top} value={top}>
+                              Top {top}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <label htmlFor="min-activities" className="text-caption font-bold text-muted-foreground">
+                      Minimum scoring activities
+                    </label>
+                    <Input
+                      id="min-activities"
+                      type="number"
+                      min={0}
+                      inputMode="numeric"
+                      placeholder="Any"
+                      className="bg-background border-none h-10"
+                      value={minActivities}
+                      onChange={(e) => setMinActivities(e.target.value.replace(/[^\d]/g, ""))}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <Label htmlFor="include-zero" className="text-caption font-normal leading-tight">
+                      Include faculty with no credits
+                      <span className="block text-xs text-muted-foreground">Ranked at zero in the selected scope</span>
+                    </Label>
+                    <Switch
+                      id="include-zero"
+                      checked={includeZero}
+                      onCheckedChange={setIncludeZero}
+                      disabled={Number(minActivities) > 0}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3 animate-in fade-in">
                 <div className="space-y-2">
@@ -1482,9 +1840,13 @@ export default function DynamicReportsPage() {
         <main className="lg:col-span-3 space-y-6">
           <div className="rounded-lg border border-primary/20 bg-primary/5 px-5 py-4">
             <p className="text-sm font-bold text-foreground">
-              {academicYear === "all"
-                ? "Overall report · All academic years"
-                : `Academic year report · ${academicYear}`}
+              {view === "ranking"
+                ? "Faculty ranking"
+                : academicYears.length
+                  ? "Academic year report"
+                  : "Overall report"}
+              {" · "}
+              {yearLabel}
             </p>
             <p className="text-xs text-muted-foreground mt-1">
               {scopeLabel}
